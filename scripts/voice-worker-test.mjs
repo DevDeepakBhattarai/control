@@ -46,10 +46,31 @@ async function run({ tabs = [], storage = {}, kind = "voice_start", responses = 
 	vm.runInContext(script, context);
 	await new Promise(resolve => setImmediate(resolve));
 	vm.runInContext("pollGeneration++; pollController?.abort(); voicePollController?.abort();", context);
+	const protectionBefore = {
+		newChat: await context.isVoiceConversation(root),
+		saved: await context.isVoiceConversation(first),
+		provisional: await context.isVoiceConversation(localUrl),
+	};
 	await context.executeVoiceCommand({ id: "voice", feature: "voice", kind, targetUrl: root, discover: true }, "chrome");
-	return { calls, created, reloaded, results, storage };
+	return { calls, created, reloaded, results, storage, protectionBefore };
 }
 const tab = (id, url, voice = "closed") => ({ id, url, voice, status: "complete" });
+{
+	const result = await run({ tabs: [{ id: 1, url: root, status: "complete" }],
+		storage: { voiceTabId: 1, voiceTabUrl: root, voiceConversationUrl: root } });
+	assert.equal(result.protectionBefore.newChat, false,
+		"the shared new-chat URL is not mistaken for a protected Voice conversation during worker startup");
+}
+{
+	const result = await run({ tabs: [{ id: 1, url: first, status: "complete" }],
+		storage: { voiceTabId: 1, voiceTabUrl: first, voiceConversationUrl: first } });
+	assert.equal(result.protectionBefore.saved, true, "the saved Voice conversation remains protected");
+}
+{
+	const result = await run({ tabs: [{ id: 1, url: localUrl, status: "complete" }],
+		storage: { voiceTabId: 1, voiceTabUrl: localUrl, voiceConversationUrl: localUrl } });
+	assert.equal(result.protectionBefore.provisional, true, "the provisional Voice conversation remains protected");
+}
 {
 	const result = await run({ onCommand: tab => { tab.url = localUrl; }, responses: [
 		{ ok: true, result: { status: "active", conversationUrl: localUrl, microphone: "unmuted" } },

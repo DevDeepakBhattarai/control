@@ -1,6 +1,6 @@
 (() => {
   const handlerKey = "__localCodexSupportInstalled";
-  const contentScriptVersion = "1.20.6";
+  const contentScriptVersion = "1.22.0";
   if (globalThis[handlerKey]?.version === contentScriptVersion) return;
   globalThis[handlerKey] = { version: contentScriptVersion };
 
@@ -443,7 +443,7 @@
         status: "idle", ...(title ? { title } : {}), workedSeconds, users,
         assistant: {
           synthetic: !text,
-          hasMedia: Boolean(finalMessage?.querySelector('img, video, audio, canvas, [data-testid*="artifact"], [data-testid*="generated-image"]')),
+          hasMedia: hasAssistantMedia(lastTurn, userTurns().at(-1)),
           text: text || "[Thread stopped before an assistant response was produced.]",
         },
       };
@@ -500,6 +500,7 @@
         users,
         assistant: {
           synthetic: true,
+          hasMedia: hasAssistantMedia(assistantTurn),
           text: "[Thread stopped before a final assistant response was produced.]",
         },
       };
@@ -515,7 +516,7 @@
       users,
       assistant: {
         synthetic: !text,
-        hasMedia: Boolean(finalMessage?.querySelector('img, video, audio, canvas, [data-testid*="artifact"], [data-testid*="generated-image"]')),
+        hasMedia: hasAssistantMedia(assistantTurn),
         id: finalMessage.getAttribute("data-message-id"),
         text: text || "[Thread stopped before a final assistant response was produced.]",
       },
@@ -906,7 +907,8 @@
     };
 
     const refresh = () => {
-      const currentUrl = conversationUrl();
+      if (globalThis[handlerKey]?.version !== contentScriptVersion) return;
+      dismissRenewalReminder();
       observeComposerAction();
     };
 
@@ -925,6 +927,21 @@
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start, { once: true });
     else start();
     if (typeof setInterval === "function") setInterval(refresh, 1_000);
+  }
+
+  function dismissRenewalReminder() {
+    for (const dialog of document.querySelectorAll('[role="dialog"], [role="alertdialog"], dialog')) {
+      if (!dialog.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) || !noticeBelongsToCurrentTurn(dialog)) continue;
+      const title = [...dialog.querySelectorAll('h1, h2, h3, [role="heading"]')]
+        .some(heading => /^Renew your ChatGPT Plus plan$/i.test(heading.textContent?.trim() ?? ""));
+      if (!title || !/your last payment failed/i.test(dialog.textContent ?? "")) continue;
+      const buttons = [...dialog.querySelectorAll('button, [role="button"]')]
+        .filter(button => isActionableButton(button) && button.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }));
+      const label = button => (button.getAttribute("aria-label") ?? button.textContent ?? "").trim();
+      const dismiss = buttons.find(button => /^not now$/i.test(label(button))) ??
+        buttons.find(button => /^close$/i.test(label(button)));
+      dismiss?.click();
+    }
   }
 
   function getComposer() {
@@ -1072,6 +1089,14 @@
     const user = turn.querySelector('[data-message-author-role="user"]') ?? turn;
     return user.querySelector('[data-markdown-text-tone="user-message"]') ??
       user.querySelector('[data-testid="collapsible-user-message-content"]') ?? user;
+  }
+
+  // Generated images can render beside the markdown message rather than inside it,
+  // so search the whole response. Media inside or before the user message belongs to the user.
+  function hasAssistantMedia(root, userMessage) {
+    return [...(root?.querySelectorAll?.('img, video, audio, canvas, [data-testid*="artifact"], [data-testid*="generated-image"]') ?? [])]
+      .some(node => !userMessage || (!userMessage.contains(node) &&
+        Boolean(userMessage.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING)));
   }
 
   function finalAssistantMessage(turn) {

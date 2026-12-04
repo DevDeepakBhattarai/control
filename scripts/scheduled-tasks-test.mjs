@@ -68,7 +68,9 @@ try {
 	const running = schedules.tick(services);
 	const command = await commands.claim("executor", ["threadMessaging"], 1000);
 	assert.equal(command.kind, "send_message");
-	assert.equal(command.message, "Edited before delivery", "delivery uses the edited prompt");
+	assert.equal(command.message.split("\n")[0], "Edited before delivery", "delivery uses the edited prompt");
+	assert.match(command.message, /Use the "Codex" connector for all local work/, "the prompt tells the worker which connector to use");
+	assert.equal(command.connectorName, undefined, "the composer is not driven to attach the connector");
 	assert.equal(command.temporary, undefined, "scheduled occurrences use normal saved chats");
 	assert.equal(command.targetUrl, "https://chatgpt.com/");
 	assert.equal((await request(`/${queued.id}/cancel`, { method: "PUT" })).status, 409, "claimed tasks cannot be cancelled as if unsent");

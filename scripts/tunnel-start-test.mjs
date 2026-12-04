@@ -170,7 +170,7 @@ test(
 
       assert.equal(result.error, undefined, result.error?.message);
       assert.equal(result.status, 0, result.stderr);
-      assert.equal(existsSync(path.join(startupDirectory, "Local Computer Control MCP.lnk")), true);
+      assert.equal(existsSync(path.join(startupDirectory, "Control.lnk")), true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

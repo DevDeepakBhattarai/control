@@ -82,7 +82,57 @@ try {
 		button.onclick = globalThis.hostSend;
 	});
 	const scriptPath = process.env.CHATGPT_CONTENT_SCRIPT ?? "support-extension/content-script.js";
+	phase = "renewal reminder dismissal";
+	await page.evaluate(() => { globalThis.renewalClicks = []; });
+	const showRenewal = options => page.evaluate(options => {
+		const dialog = document.createElement("div");
+		dialog.dataset.renewalFixture = options.id;
+		dialog.setAttribute("role", "dialog");
+		dialog.innerHTML = `<h2>${options.title ?? "Renew your ChatGPT Plus plan"}</h2><p>Your last payment failed. Update your payment method to continue using ChatGPT Plus.</p>`;
+		dialog.hidden = options.hidden === true;
+		if (options.invisible) dialog.style.visibility = "hidden";
+		for (const label of options.buttons ?? ["Close", "Pay now"]) {
+			const button = document.createElement("button");
+			button.textContent = label;
+			if (options.icon && label === "Close") { button.textContent = ""; button.setAttribute("aria-label", "Close"); }
+			button.disabled = options.disabled === true && label !== "Pay now";
+			button.onclick = () => {
+				globalThis.renewalClicks.push(`${options.id}:${label}`);
+				if (label !== "Pay now") dialog.remove();
+			};
+			dialog.append(button);
+		}
+		if (options.quoted) {
+			const quote = document.createElement("div");
+			quote.setAttribute("data-message-author-role", "assistant");
+			quote.append(dialog);
+			document.querySelector("main").append(quote);
+		} else document.body.append(dialog);
+	}, options);
+	await showRenewal({ id: "initial" });
 	await page.addScriptTag({ content: await readFile(scriptPath, "utf8") });
+	await page.waitForFunction(() => globalThis.renewalClicks.includes("initial:Close"), undefined, { timeout: 3000 });
+	await showRenewal({ id: "later", buttons: ["Close", "Not now", "Pay now"] });
+	await page.waitForFunction(() => globalThis.renewalClicks.includes("later:Not now"), undefined, { timeout: 3000 });
+	await showRenewal({ id: "again", buttons: ["Not now", "Pay now"] });
+	await page.waitForFunction(() => globalThis.renewalClicks.includes("again:Not now"), undefined, { timeout: 3000 });
+	await showRenewal({ id: "icon", icon: true });
+	await page.waitForFunction(() => globalThis.renewalClicks.includes("icon:Close"), undefined, { timeout: 3000 });
+	await showRenewal({ id: "unrelated", title: "Manage your subscription" });
+	await showRenewal({ id: "quoted", quoted: true });
+	await showRenewal({ id: "hidden", hidden: true });
+	await showRenewal({ id: "invisible", invisible: true });
+	await showRenewal({ id: "disabled", disabled: true });
+	await page.waitForTimeout(1200);
+	assert.deepEqual(await page.evaluate(() => globalThis.renewalClicks), ["initial:Close", "later:Not now", "again:Not now", "icon:Close"],
+		"only the renewal reminder is dismissed, without clicking payment, hidden, disabled, or quoted controls");
+	await page.evaluate(() => { document.querySelector('[data-renewal-fixture="disabled"] button').disabled = false; });
+	await page.waitForFunction(() => globalThis.renewalClicks.includes("disabled:Close"), undefined, { timeout: 3000 });
+	await page.evaluate(() => {
+		document.querySelectorAll("[data-renewal-fixture]").forEach(dialog => dialog.remove());
+		document.querySelector("main").replaceChildren();
+	});
+	phase = "initial delivery";
 	const execute = command => page.evaluate(command => new Promise(resolve => {
 		globalThis.automationListener({ type: "local-codex-support/automation-v1", command }, {}, resolve);
 	}), command);
@@ -129,6 +179,25 @@ try {
 	const imageOnly = await execute({ kind: "inspect_thread" });
 	assert.equal(imageOnly.result.assistant.synthetic, true);
 	assert.equal(imageOnly.result.assistant.hasMedia, true, "an image-only final answer exists even without extracted text");
+	await page.evaluate(() => {
+		const final = [...document.querySelectorAll('[data-markdown-text-tone="primary"]')].at(-1);
+		const image = final.querySelector("img");
+		final.innerHTML = "";
+		final.after(image);
+		globalThis.besideFinalImage = image;
+	});
+	const imageBeside = await execute({ kind: "inspect_thread" });
+	assert.equal(imageBeside.result.assistant.synthetic, true);
+	assert.equal(imageBeside.result.assistant.hasMedia, true, "a generated image rendered beside the message text is a final answer");
+	await page.evaluate(() => {
+		globalThis.besideFinalImage.remove();
+		const user = [...document.querySelectorAll('[data-chatgpt-search-unit-key$=":user"]')].at(-1);
+		globalThis.uploadedImage = document.createElement("img");
+		user.appendChild(globalThis.uploadedImage);
+	});
+	const userUpload = await execute({ kind: "inspect_thread" });
+	assert.equal(userUpload.result.assistant.hasMedia, false, "an image the user uploaded is not an assistant answer");
+	await page.evaluate(() => globalThis.uploadedImage.remove());
 	await page.evaluate(() => {
 		const final = [...document.querySelectorAll('[data-markdown-text-tone="primary"]')].at(-1);
 		final.innerHTML = globalThis.originalFinalMarkup;

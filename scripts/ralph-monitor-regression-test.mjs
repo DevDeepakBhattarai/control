@@ -1,11 +1,58 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rename, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
 import { RalphController, RalphRegistry, SupportCommandBus } from "../dist/chatgpt-support.js";
 
 const caseName = process.argv[2];
+
+async function testStorageFailureRecovery() {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "ralph-storage-recovery-"));
+  const unavailable = `${directory}-unavailable`;
+  const registry = await RalphRegistry.open(directory);
+  const commands = new SupportCommandBus();
+  const controller = new RalphController({ registry, commands, apiKey: "fixture-key", model: "fixture-model",
+    auditLogPath: path.join(directory, "audit.log"), checkEveryMs: 60_000 });
+  const url = "https://chatgpt.com/c/55555555-5555-4555-8555-555555555555";
+  const threadId = url.split("/c/")[1];
+  const errors = [];
+  const originalError = console.error;
+  console.error = (...args) => { errors.push(args.map(String).join(" ")); };
+  const until = async (predicate) => {
+    const deadline = Date.now() + 2_000;
+    while (Date.now() < deadline) {
+      if (await predicate()) return;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.fail("Monitor did not finish the storage failure or recovery check");
+  };
+  try {
+    await registry.register(url, { manual: true });
+    await registry.scheduleNow(threadId);
+    await rename(directory, unavailable);
+    await controller.tick();
+    const failed = await commands.claim("chrome", ["ralph"], 1000, undefined, [url]);
+    assert.equal(failed.kind, "inspect_thread");
+    commands.complete({ commandId: failed.id, browserId: "chrome", kind: failed.kind, ok: false, error: "Inspection failed" });
+    await until(() => errors.some(error => error.includes("ENOENT")));
+    await rename(unavailable, directory);
+    await controller.tick();
+    const recovered = await commands.claim("chrome", ["ralph"], 1000, undefined, [url]);
+    assert.equal(recovered.kind, "inspect_thread", "a failed write must release the in-flight check for recovery");
+    commands.complete({ commandId: recovered.id, browserId: "chrome", kind: recovered.kind, ok: true,
+      result: { status: "running", workedSeconds: null, users: [], assistant: { synthetic: true, text: "" } } });
+    await until(async () => (await registry.threads())[0].activity === "running");
+    assert.equal((await (await RalphRegistry.open(directory)).threads())[0].activity, "running",
+      "monitoring resumes persistent updates after storage returns");
+  } finally {
+    controller.close();
+    commands.close();
+    console.error = originalError;
+    await rm(directory, { recursive: true, force: true });
+    await rm(unavailable, { recursive: true, force: true });
+  }
+}
 
 async function testInlineStreamFailureDetection() {
   let automationListener;
@@ -169,9 +216,44 @@ async function testMissingFinalResponseContinues() {
   }
 }
 
+async function testImageOnlyResponseCompletes() {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "ralph-monitor-regression-"));
+  const registry = await RalphRegistry.open(directory, 1);
+  const commands = new SupportCommandBus();
+  const previousFetch = globalThis.fetch;
+  let apiCalls = 0;
+  globalThis.fetch = async () => { apiCalls += 1; throw new Error("An image-only response must complete without classification."); };
+  const controller = new RalphController({ registry, commands, apiKey: "fixture-key", model: "fixture-model",
+    auditLogPath: path.join(directory, "audit.log"), checkEveryMs: 60_000 });
+  try {
+    const url = "https://chatgpt.com/c/44444444-4444-4444-8444-444444444444";
+    const threadId = url.split("/c/")[1];
+    await registry.register(url, { manual: true });
+    await registry.scheduleNow(threadId);
+    await controller.tick();
+    const inspect = await commands.claim("chrome", ["ralph"], 1000, undefined, [url]);
+    commands.complete({ commandId: inspect.id, browserId: "chrome", kind: inspect.kind, ok: true, result: {
+      status: "idle", workedSeconds: null,
+      users: [{ id: "u1", text: "Generate an image of a lighthouse." }],
+      assistant: { synthetic: true, hasMedia: true, text: "[Thread stopped before a final assistant response was produced.]" },
+    } });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(await commands.claim("chrome", ["ralph"], 0), undefined, "a generated image never receives a Continue message");
+    assert.equal(apiCalls, 0);
+    assert.equal(await registry.isActive(threadId), false, "an image-only final response completes the thread");
+  } finally {
+    controller.close();
+    commands.close();
+    globalThis.fetch = previousFetch;
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
 if (!caseName || caseName === "inline") await testInlineStreamFailureDetection();
+if (!caseName || caseName === "image") await testImageOnlyResponseCompletes();
 if (!caseName || caseName === "idle") await testIdleCompletionClassification();
 if (!caseName || caseName === "synthetic") await testMissingFinalResponseContinues();
+if (!caseName || caseName === "storage") await testStorageFailureRecovery();
 
 async function testPageErrorRecoveryDispatch() {
   const source = await readFile("support-extension/service-worker.js", "utf8");

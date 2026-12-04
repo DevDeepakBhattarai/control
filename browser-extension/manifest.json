@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Local Codex Browser Bridge",
-  "version": "0.5.2",
-  "description": "Connects the local Codex MCP server to this Chrome profile for reliable browser automation.",
+  "name": "Control Automation",
+  "version": "0.5.3",
+  "description": "Connects the Control MCP server to this Chrome profile for reliable browser automation.",
   "minimum_chrome_version": "118",
   "permissions": [
     "alarms",
@@ -24,6 +24,7 @@
       ],
       "js": [
         "control-overlay.js",
+        "page-control.js",
         "content-script.js"
       ],
       "run_at": "document_start"
@@ -42,7 +43,7 @@
     }
   ],
   "action": {
-    "default_title": "Local Codex Browser Bridge"
+    "default_title": "Control Automation"
   },
   "content_security_policy": {
     "extension_pages": "script-src 'self'; object-src 'self'; connect-src 'self' ws://127.0.0.1:*"

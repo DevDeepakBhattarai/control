@@ -1,24 +1,69 @@
 {
   "manifest_version": 3,
-  "name": "Local Codex Support",
-  "version": "1.20.6",
-  "description": "Runs bounded ChatGPT tasks, stores reports, and delivers completion to parent agents.",
-  "permissions": ["alarms", "scripting", "sidePanel", "storage", "tabs", "webNavigation"],
-  "side_panel": { "default_path": "popup.html?view=sidepanel" },
-  "host_permissions": ["https://chatgpt.com/*", "http://127.0.0.1/*"],
-  "background": { "service_worker": "service-worker.js" },
-  "content_scripts": [{
-    "matches": ["https://chatgpt.com/*"],
-    "js": ["voice-audio.js"],
-    "world": "MAIN",
-    "run_at": "document_start"
-  }, {
-    "matches": ["https://chatgpt.com/*"],
-    "js": ["content-script.js"],
-    "run_at": "document_start"
-  }],
+  "name": "Control Support",
+  "version": "1.22.0",
+  "description": "Runs bounded ChatGPT, Gemini, and Claude Duet tasks, stores reports, and delivers completion to parent agents.",
+  "permissions": [
+    "alarms",
+    "scripting",
+    "sidePanel",
+    "storage",
+    "tabs",
+    "webNavigation"
+  ],
+  "side_panel": {
+    "default_path": "popup.html?view=sidepanel"
+  },
+  "host_permissions": [
+    "https://chatgpt.com/*",
+    "https://gemini.google.com/*",
+    "https://claude.ai/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "service-worker.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://chatgpt.com/*"
+      ],
+      "js": [
+        "voice-audio.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://chatgpt.com/*"
+      ],
+      "js": [
+        "content-script.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://gemini.google.com/*"
+      ],
+      "js": [
+        "gemini-content-script.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://claude.ai/duet*"
+      ],
+      "js": [
+        "claude-duet-content-script.js"
+      ],
+      "run_at": "document_start"
+    }
+  ],
   "action": {
-    "default_title": "Open Local Codex sidebar"
+    "default_title": "Open Control Support sidebar"
   },
   "content_security_policy": {
     "extension_pages": "script-src 'self'; object-src 'self'; connect-src http://127.0.0.1:*"

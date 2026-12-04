@@ -1,5 +1,7 @@
 # ADR 0002: blocking local delegation
 
+The thread-facing tool and nested delegation policy in this historical decision are superseded by [ADR 0003](0003-unified-thread-delegation.md).
+
 This decision replaces the task handoff and parent notification flow. Explicit URL binding, browser ownership, authentication, and the command bus remain in use.
 
 Local agents delegate through one CLI or authenticated loopback HTTP request. The request stays open until completion, cancellation, or startup failure. The parent keeps its turn active. HTTP keepalive whitespace preserves the response during long assignments. An interrupted client reconnects to the existing job.

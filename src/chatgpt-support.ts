@@ -6,6 +6,31 @@ import type { Request, RequestHandler, Response } from "express";
 import type { McpServer, CallToolResult } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { SubagentJobRegistry } from "./subagent-jobs.js";
+import {
+  canonicalProjectId,
+  defaultChannelNameForJob,
+  defaultStartUrlForProvider,
+  geminiAccountIndexSchema,
+  geminiThinkingLevelSchema,
+  inferProviderFromUrl,
+  normalizeThreadTitle,
+  parseConversationUrl,
+  providerSchema,
+  type AgentProvider,
+  type GeminiThinkingLevel,
+} from "./providers.js";
+export {
+  defaultStartUrlForProvider,
+  inferProviderFromUrl,
+  parseConversationUrl,
+  providerSchema,
+  type AgentProvider,
+} from "./providers.js";
+
+const threadIdParamSchema = z.union([
+  z.string().uuid(),
+  z.string().regex(/^(?:gemini|claude-duet):[A-Za-z0-9_-]{1,128}$/),
+]);
 
 const MAX_RALPH_THREADS = 2_000;
 const MAX_RALPH_PROJECTS = 100;
@@ -16,6 +41,8 @@ const MIN_RALPH_INTERVAL_SECONDS = 2 * 60;
 const MAX_RALPH_INTERVAL_SECONDS = 24 * 60 * 60;
 const RALPH_SCHEDULER_TICK_MS = 1_000;
 const FAILURE_RETRY_MS = 2 * 60 * 1000;
+// A conversation the signed-in ChatGPT account cannot open stays unreachable until the user changes accounts.
+const INACCESSIBLE_RETRY_MS = 6 * 60 * 60 * 1000;
 const COMMAND_TIMEOUT_MS = 20 * 60 * 1000;
 const INSPECT_CLAIM_LEASE_MS = 5 * 60 * 1000;
 const CLAIM_WAIT_MS = 20_000;
@@ -61,7 +88,7 @@ function replayToolRequest(replayKey: string, createResult: () => Promise<CallTo
   return result;
 }
 
-export const SUBAGENT_AGENT_INSTRUCTION = "For reviews, browser work, application testing, or bounded independent assignments in a large task, use the blocking local CLI with a specification file. Keep planning, implementation, diagnosis, reproduction, and evidence collection in the parent unless the user assigns them to a worker. Keep the parent turn active until the command returns and read the complete report. Assigned workers execute their specification themselves and publish their report through the supplied temporary file and rename.";
+export const SUBAGENT_AGENT_INSTRUCTION = "Use the Control thread tool or local CLI (node dist/cli.js) to delegate independent work across ChatGPT, Gemini, or Claude Duet when useful. A worker may delegate bounded work and remains responsible for evaluating its results. Keep one writer per shared workspace. Read complete reports and reported outcome; receiving a report does not mean verification passed.";
 
 export const supportFeatureSchema = z.enum(["ralph", "threadMessaging", "threadPreparation", "threadLifecycle", "voice"]);
 export type SupportFeature = z.infer<typeof supportFeatureSchema>;
@@ -81,6 +108,7 @@ export const threadInspectionSchema = z.discriminatedUnion("status", [
     users: z.array(threadMessageSchema),
     assistant: z.object({
       synthetic: z.boolean(),
+      hasMedia: z.boolean().optional(),
       id: z.string().nullable().optional(),
       text: z.string(),
     }),
@@ -137,6 +165,7 @@ const supportCommandSchema = z.union([
     kind: z.literal("send_message"),
     targetUrl: z.string().url(),
     message: z.string(),
+    stopBeforeSend: z.boolean().optional(),
   }),
   z.object({
     id: z.string(),
@@ -148,6 +177,12 @@ const supportCommandSchema = z.union([
     connectorName: z.string().min(1).optional(),
     temporary: z.boolean().optional(),
     taskJobId: z.uuid().optional(),
+    provider: providerSchema.optional(),
+    createChannel: z.boolean().optional(),
+    channelName: z.string().min(1).max(120).optional(),
+    stopBeforeSend: z.boolean().optional(),
+    geminiModel: z.string().min(1).max(60).optional(),
+    geminiThinkingLevel: geminiThinkingLevelSchema.optional(),
   }),
   z.object({
     id: z.string(),
@@ -436,6 +471,7 @@ export class SupportCommandBus {
         (this.voiceConfigurations.has(targetThreadId) || (command.kind === "send_message" && this.recoveryReservation(targetThreadId)))) {
       throw new Error("The conversation has Voice configuration or recovery in progress. The command was not sent. Retry after it finishes.");
     }
+    if ("taskJobId" in command && command.taskJobId && this.jobs?.isTaskPausedNow(command.taskJobId)) throw new Error("Task startup is paused or cancelled.");
     if (targetThreadId && command.feature !== "voice" && command.kind !== "stop_thread" && command.kind !== "close_thread" && this.isThreadPaused(targetThreadId)) throw new Error("Thread automation is paused.");
     if (command.feature === "ralph" && targetThreadId && this.jobs?.blocksContinuationNow(targetThreadId)) {
       throw new Error("RALPH is paused for this task handoff.");
@@ -456,6 +492,7 @@ export class SupportCommandBus {
           (command.kind === "send_message" && this.recoveryReservation(targetThreadId)))) {
       throw new Error("The conversation has Voice configuration or recovery in progress. The command was not sent. Retry after it finishes.");
     }
+    if ("taskJobId" in command && command.taskJobId && this.jobs?.isTaskPausedNow(command.taskJobId)) throw new Error("Task startup is paused or cancelled.");
     if (targetThreadId && command.feature !== "voice" && command.kind !== "stop_thread" && command.kind !== "close_thread" && this.isThreadPaused(targetThreadId)) throw new Error("Thread automation is paused.");
     return new Promise<SupportCommandResult>((resolve, reject) => {
       const pending: PendingCommand = {
@@ -539,7 +576,7 @@ export class SupportCommandBus {
 
   private executorUnavailableError(feature: SupportFeature) {
     return new Error(
-      `Chrome is running, but Local Codex Support did not connect as a ${feature} executor. ` +
+      `Chrome is running, but Control Support did not connect as a ${feature} executor. ` +
       'In the Chrome automation profile, reload the generated .data/support-extension and enable the designated preparation/automation executor plus the required support feature.',
     );
   }
@@ -771,6 +808,10 @@ export class SupportCommandBus {
     let threadId: string | undefined;
     try { threadId = parseConversationUrl(target).threadId; } catch { /* New chats have no saved thread yet. */ }
     if (threadId && command.kind !== "stop_thread" && command.kind !== "close_thread" && this.isThreadPaused(threadId)) return false;
+    if (command.kind === "stop_thread" && threadId && [...this.pending.values()].some(({ command: pending, claimedBy }) => {
+      if (!claimedBy || pending.kind !== "send_message") return false;
+      try { return parseConversationUrl(pending.targetUrl).threadId === threadId; } catch { return false; }
+    })) return false;
     if (this.automationPausedUntil()) return false;
     if (command.kind !== "send_message") return true;
     if (this.messageCooldownUntil()) return false;
@@ -807,9 +848,16 @@ export class SupportCommandBus {
 const ralphThreadSchema = z.object({
   conversationUrl: z.string().url(),
   threadId: z.string(),
+  provider: providerSchema.optional(),
   title: z.string().optional(),
-  parentThreadId: z.union([z.uuid(), z.string().regex(/^api:[a-zA-Z0-9_-]{1,100}$/)]).optional(),
+  parentThreadId: z.union([
+    z.uuid(),
+    z.string().regex(/^(?:gemini|claude-duet):[A-Za-z0-9_-]{1,128}$/),
+    z.string().regex(/^api:[a-zA-Z0-9_-]{1,100}$/),
+    z.string().regex(/^mcp:[^:]+:[\s\S]+$/),
+  ]).optional(),
   manuallyRegistered: z.boolean().optional(),
+  createdBySession: z.string().optional(),
   agentCreated: z.boolean().optional(),
   registeredAt: z.string(),
   nextCheckAt: z.number(),
@@ -848,7 +896,27 @@ const ralphStoreSchema = z.object({
   subagentProjectUrl: z.string().url().optional(),
   automationPausedUntil: z.number().int().nonnegative().optional(),
   voiceConversationUrl: z.string().url().optional(),
+  geminiAccounts: z.array(geminiAccountIndexSchema).max(20).optional(),
+  geminiAccountCursor: z.number().int().nonnegative().optional(),
+  geminiModel: z.string().min(1).max(60).optional(),
+  geminiThinkingLevel: geminiThinkingLevelSchema.optional(),
 });
+
+function defaultGeminiAccounts(): number[] {
+  const raw = process.env.GEMINI_ACCOUNTS;
+  if (raw) {
+    const parsed = [...new Set(
+      raw.split(",")
+        .map((part) => Number(part.trim()))
+        .filter((value) => Number.isInteger(value) && value >= 0 && value <= 20),
+    )];
+    if (parsed.length > 0) return parsed;
+  }
+  return [1, 2];
+}
+const DEFAULT_GEMINI_MODEL = (process.env.GEMINI_DEFAULT_MODEL ?? "Neon").trim() || "Neon";
+const DEFAULT_GEMINI_THINKING_LEVEL: GeminiThinkingLevel =
+  geminiThinkingLevelSchema.safeParse((process.env.GEMINI_DEFAULT_THINKING_LEVEL ?? "high").trim().toLowerCase()).data ?? "high";
 type RalphStore = z.infer<typeof ralphStoreSchema>;
 const ralphLoopIntervalSecondsSchema = z.number().int()
   .min(MIN_RALPH_INTERVAL_SECONDS)
@@ -1016,11 +1084,49 @@ export class RalphRegistry {
 
   async settings() {
     await this.queue;
+    const geminiAccounts = this.state.geminiAccounts?.length ? [...this.state.geminiAccounts] : defaultGeminiAccounts();
     return {
       loopIntervalSeconds: this.state.loopIntervalMs / 1000,
       minWorkedSeconds: this.state.minWorkedSeconds,
       subagentProjectUrl: this.state.subagentProjectUrl,
+      geminiAccounts,
+      geminiModel: this.state.geminiModel ?? DEFAULT_GEMINI_MODEL,
+      geminiThinkingLevel: this.state.geminiThinkingLevel ?? DEFAULT_GEMINI_THINKING_LEVEL,
     };
+  }
+
+  async setGeminiSettings(input: { geminiAccounts?: number[]; geminiModel?: string; geminiThinkingLevel?: GeminiThinkingLevel }) {
+    return this.update((state) => {
+      if (input.geminiAccounts !== undefined) {
+        const cleaned = [...new Set(input.geminiAccounts.map((entry) => geminiAccountIndexSchema.parse(entry)))];
+        if (cleaned.length === 0) throw new Error("At least one Gemini account index is required.");
+        state.geminiAccounts = cleaned;
+        state.geminiAccountCursor = (state.geminiAccountCursor ?? 0) % cleaned.length;
+      }
+      if (input.geminiModel !== undefined) {
+        const trimmed = input.geminiModel.trim();
+        if (!trimmed) throw new Error("Gemini model name cannot be empty.");
+        state.geminiModel = trimmed.slice(0, 60);
+      }
+      if (input.geminiThinkingLevel !== undefined) {
+        state.geminiThinkingLevel = geminiThinkingLevelSchema.parse(input.geminiThinkingLevel);
+      }
+      return {
+        geminiAccounts: state.geminiAccounts ?? defaultGeminiAccounts(),
+        geminiModel: state.geminiModel ?? DEFAULT_GEMINI_MODEL,
+        geminiThinkingLevel: state.geminiThinkingLevel ?? DEFAULT_GEMINI_THINKING_LEVEL,
+      };
+    });
+  }
+
+  async nextGeminiAccount(): Promise<number> {
+    return this.update((state) => {
+      const accounts = state.geminiAccounts?.length ? state.geminiAccounts : defaultGeminiAccounts();
+      const cursor = (state.geminiAccountCursor ?? 0) % accounts.length;
+      const selected = accounts[cursor];
+      state.geminiAccountCursor = (cursor + 1) % accounts.length;
+      return selected;
+    });
   }
 
   async setSubagentProjectUrl(value: string | null) {
@@ -1078,7 +1184,7 @@ export class RalphRegistry {
 
   async register(
     conversationUrl: string,
-    options: { externalUpdate?: boolean; manual?: boolean; checkForCompletion?: boolean; reactivate?: boolean; agentCreated?: boolean; title?: string; parentThreadId?: string; activity?: "running" | "idle" | "blocked" } = {},
+    options: { externalUpdate?: boolean; manual?: boolean; checkForCompletion?: boolean; reactivate?: boolean; agentCreated?: boolean; title?: string; parentThreadId?: string; createdBySession?: string; activity?: "running" | "idle" | "blocked" } = {},
   ): Promise<"ignored" | "registered" | "active" | "reactivated"> {
     const conversation = parseConversationUrl(conversationUrl);
     const title = normalizeThreadTitle(options.title);
@@ -1090,11 +1196,13 @@ export class RalphRegistry {
       if (!options.manual && options.checkForCompletion === undefined && !options.agentCreated && !projectAllowed &&
           !existing?.manuallyRegistered && !existing?.agentCreated) return "ignored" as const;
       if (existing) {
+        existing.provider = conversation.provider;
         if (options.externalUpdate) existing.externalRevision = randomUUID();
         if (existing.conversationUrl !== conversation.conversationUrl) existing.conversationUrl = conversation.conversationUrl;
         if (title) existing.title = title;
         if (options.parentThreadId) existing.parentThreadId = options.parentThreadId;
         if (options.manual) existing.manuallyRegistered = true;
+        if (options.createdBySession && !existing.createdBySession) existing.createdBySession = options.createdBySession;
         if (options.agentCreated) existing.agentCreated = true;
         const settingManaged = !projectAllowed && !existing.agentCreated && !existing.parentThreadId &&
           (existing.observedOnly || existing.completionCheckEnabled !== undefined);
@@ -1145,10 +1253,12 @@ export class RalphRegistry {
       state.threads.push({
         conversationUrl: conversation.conversationUrl,
         threadId: conversation.threadId,
+        provider: conversation.provider,
         checkRevision: randomUUID(),
         ...(title ? { title } : {}),
         ...(options.parentThreadId ? { parentThreadId: options.parentThreadId } : {}),
         ...(options.manual ? { manuallyRegistered: true } : {}),
+        ...(options.createdBySession ? { createdBySession: options.createdBySession } : {}),
         ...(options.agentCreated ? { agentCreated: true } : {}),
         ...(!options.agentCreated && !options.parentThreadId && !projectAllowed && options.checkForCompletion !== undefined
           ? { completionCheckEnabled: options.checkForCompletion, ...(options.checkForCompletion ? {} : { observedOnly: true }) }
@@ -1237,6 +1347,16 @@ export class RalphRegistry {
       thread.lastCheckedAt = new Date().toISOString();
       thread.lastError = error.slice(0, 1_000);
       thread.nextCheckAt = Date.now() + FAILURE_RETRY_MS;
+    });
+  }
+
+  async recordInaccessible(threadId: string, error: string) {
+    await this.update((state) => {
+      const thread = state.threads.find((entry) => entry.threadId === threadId && entry.state === "active");
+      if (!thread) return;
+      thread.lastCheckedAt = new Date().toISOString();
+      thread.lastError = error.slice(0, 1_000);
+      thread.nextCheckAt = Date.now() + INACCESSIBLE_RETRY_MS;
     });
   }
 
@@ -1338,14 +1458,7 @@ export class RalphRegistry {
   }
 }
 
-const canonicalProjectPattern = /^(g-p-[0-9a-f]{32})(?:-[A-Za-z0-9_-]+)?$/i;
 
-function canonicalProjectId(value: string) {
-  const known = value.match(canonicalProjectPattern);
-  if (known) return known[1].toLowerCase();
-  if (!/^[A-Za-z0-9_-]+$/.test(value)) throw new Error("Invalid ChatGPT project id.");
-  return value;
-}
 
 export function normalizeSubagentProjectUrl(value: string) {
   const url = new URL(value.trim());
@@ -1370,31 +1483,7 @@ export function parseRalphProjectId(value: string) {
   return canonicalProjectId(match[1]);
 }
 
-export function parseConversationUrl(value: string) {
-  const url = new URL(value);
-  const match = url.pathname.match(/^(?:\/g\/([A-Za-z0-9_-]+))?\/c\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\/?$/i);
-  if (url.origin !== "https://chatgpt.com" || url.username || url.password || !match) {
-    throw new Error("Expected a saved https://chatgpt.com conversation URL.");
-  }
-  const projectId = match[1] ? canonicalProjectId(match[1]) : undefined;
-  const threadId = match[2].toLowerCase();
-  return {
-    threadId,
-    ...(projectId ? { projectId } : {}),
-    conversationUrl: (projectId
-      ? `https://chatgpt.com/g/${projectId}/c/${threadId}`
-      : `https://chatgpt.com/c/${threadId}`) + (url.searchParams.get("temporary-chat") === "true" ? "?temporary-chat=true" : ""),
-  };
-}
 
-function normalizeThreadTitle(value: string | undefined) {
-  if (typeof value !== "string") return undefined;
-  const title = value.trim().replace(/\s+-\s+ChatGPT$/i, "").trim();
-  if (!title || /^ChatGPT(?:\s+[\u002d\u2013\u2014]\s+.+)?$/i.test(title)) return undefined;
-  const parts = title.split(/\s+[\u002d\u2013\u2014]\s+/).map((part) => part.trim());
-  if (parts.some((part) => /^New chat$/i.test(part))) return undefined;
-  return title.slice(0, 200);
-}
 interface RalphControllerOptions {
   registry: RalphRegistry;
   commands: SupportCommandBus;
@@ -1453,7 +1542,9 @@ export class RalphController {
     for (const thread of due) {
       if (this.inFlight.has(thread.threadId)) continue;
       this.inFlight.add(thread.threadId);
-      void this.check(thread).finally(() => this.inFlight.delete(thread.threadId));
+      void this.check(thread)
+        .catch((error: unknown) => console.error(`[ralph] check_failed thread=${JSON.stringify(thread.conversationUrl)}:`, error))
+        .finally(() => this.inFlight.delete(thread.threadId));
     }
   }
 
@@ -1500,6 +1591,13 @@ export class RalphController {
       if (!inspection) return;
       if (!await this.options.registry.isCheckCurrent(thread.threadId, thread)) return;
 
+      const threadProvider = thread.provider ?? parseConversationUrl(thread.conversationUrl).provider;
+      const stopBeforeSend = threadProvider === "gemini" ? true : undefined;
+      // Non-worker Claude Duet channels do not rely on DOM scraping for ordinary RALPH completion checks.
+      if (threadProvider === "claude-duet" && !thread.parentThreadId && inspection.assistant.synthetic) {
+        await this.options.registry.recordComplete(thread.threadId);
+        return;
+      }
       const checkpoint = inspection.assistant.text.trim().match(/(?:^|\n)RALPH_STATUS: (CONTINUE|WAIT_CI|BLOCKED|COMPLETE)$/)?.[1];
       if (checkpoint === "COMPLETE" || checkpoint === "BLOCKED") {
         await this.options.registry.recordComplete(thread.threadId);
@@ -1514,6 +1612,7 @@ export class RalphController {
         if (await this.options.jobs?.blocksContinuation(thread.threadId)) return;
         const resumed = await this.options.commands.execute({
           feature: "ralph", kind: "send_message", targetUrl: thread.conversationUrl,
+          ...(stopBeforeSend ? { stopBeforeSend } : {}),
           message: checkpoint === "WAIT_CI"
             ? "Resume the saved engineering checkpoint. Inspect CI once for the saved PR head, fix actionable failures, and continue the task and verification loop. If checks are still pending, save the checkpoint and end with RALPH_STATUS: WAIT_CI."
             : "Resume the saved checkpoint and continue the existing task. Preserve the sequential implementer and worker handoff. Do not start duplicate tasks or repeat completed work.",
@@ -1523,17 +1622,24 @@ export class RalphController {
         await this.options.registry.recordContinuation(thread.threadId, fingerprint);
         return;
       }
+      // An image-only answer is a final response, not a stopped turn.
+      if (inspection.assistant.synthetic && inspection.assistant.hasMedia) {
+        await this.options.registry.recordComplete(thread.threadId);
+        return;
+      }
       if (!inspection.assistant.synthetic) {
         const { minWorkedSeconds } = await this.options.registry.settings();
-        if (inspection.workedSeconds === null || inspection.workedSeconds <= minWorkedSeconds) {
+        // ChatGPT gates classification by worked duration; Gemini has no worked-duration badge and hits per-turn tool limits.
+        if (threadProvider === "chatgpt" && (inspection.workedSeconds === null || inspection.workedSeconds <= minWorkedSeconds)) {
           await this.options.registry.recordComplete(thread.threadId);
           return;
         }
+        const providerDisplay = threadProvider === "gemini" ? "Gemini" : threadProvider === "claude-duet" ? "Claude Duet" : "ChatGPT";
         if (inspection.users.length === 0 || inspection.users.some((message) => !message.text.trim())) {
-          throw new Error("RALPH could not extract every ChatGPT user message.");
+          throw new Error(`RALPH could not extract every ${providerDisplay} user message.`);
         }
         if (!inspection.assistant.text.trim()) {
-          throw new Error("RALPH could not extract the final ChatGPT assistant message.");
+          throw new Error(`RALPH could not extract the final ${providerDisplay} assistant message.`);
         }
         const decision = await decideRalphContinuation(
           inspection,
@@ -1559,6 +1665,7 @@ export class RalphController {
         feature: "ralph",
         kind: "send_message",
         targetUrl: thread.conversationUrl,
+        ...(stopBeforeSend ? { stopBeforeSend } : {}),
         message: "Continue",
       });
       if (!sendResult.ok) throw new Error(sendResult.error);
@@ -1571,6 +1678,11 @@ export class RalphController {
       const message = error instanceof Error ? error.message : String(error);
       if (/timed out/i.test(message)) {
         await this.options.registry.recordLoading(thread.threadId);
+        return;
+      }
+      if (message.startsWith("CHATGPT_THREAD_INACCESSIBLE:")) {
+        console.warn(`[ralph] thread=${JSON.stringify(thread.conversationUrl)} is not accessible to the signed-in ChatGPT account. Next check in ${INACCESSIBLE_RETRY_MS / 3_600_000} hours.`);
+        await this.options.registry.recordInaccessible(thread.threadId, message);
         return;
       }
       console.error(`[ralph] thread=${JSON.stringify(thread.conversationUrl)} failed: ${message}`);
@@ -1790,12 +1902,12 @@ export function authenticateSupportExtension(req: Request, res: Response, extens
   const candidate = Buffer.from(authorization?.startsWith("Bearer ") ? authorization.slice(7) : "");
   const expected = Buffer.from(extensionToken);
   if (candidate.length !== expected.length || !timingSafeEqual(candidate, expected)) {
-    res.status(401).json({ error: "Local Codex Support extension authentication failed." });
+    res.status(401).json({ error: "Control Support extension authentication failed." });
     return false;
   }
   const origin = req.get("origin");
   if (origin && !/^(?:chrome-extension|moz-extension):\/\/[A-Za-z0-9_-]+$/.test(origin)) {
-    res.status(403).json({ error: "Only the Local Codex Support extension may use this endpoint." });
+    res.status(403).json({ error: "Only the Control Support extension may use this endpoint." });
     return false;
   }
   return true;
@@ -1976,7 +2088,7 @@ export function ralphThreadsGetHandler(registry: RalphRegistry, extensionToken: 
       ...thread,
       waitingForTask: tasks.some((job) => job.parentThreadId === thread.threadId &&
         job.state === "pending"),
-    })), tasks, continuationEnabled, automationPausedUntil: registry.automationPausedUntil() });
+    })), tasks: tasks.filter(job => !job.dismissedAt), continuationEnabled, automationPausedUntil: registry.automationPausedUntil() });
   };
 }
 
@@ -1986,13 +2098,15 @@ export function taskActionHandler(
 ): RequestHandler {
   return async (req, res) => {
     if (!authenticateSupportExtension(req, res, extensionToken)) return;
-    const input = z.object({ action: z.enum(["cancel", "pause", "resume"]), confirmedStopped: z.boolean().optional() }).strict().safeParse(req.body);
+    const input = z.object({ action: z.enum(["cancel", "pause", "resume", "dismiss"]), confirmedStopped: z.boolean().optional() }).strict().safeParse(req.body);
     const id = z.string().uuid().safeParse(req.params.jobId);
     if (!input.success || !id.success) { res.status(400).json({ error: "Invalid task action." }); return; }
     try {
       const job = await jobs.job(id.data);
       if (!job) { res.status(404).json({ error: "Task not found." }); return; }
-      if (job.state !== "pending") {
+      if (input.data.action === "dismiss") {
+        await jobs.dismiss(job.jobId);
+      } else if (job.state !== "pending") {
         if (input.data.action !== "cancel" || job.state !== "cancelled") throw new Error("Only pending tasks can be changed.");
       } else if (input.data.action === "cancel") {
         // Cancellation is durable even when the worker tab or browser is gone.
@@ -2024,7 +2138,7 @@ export function taskActionHandler(
 export function ralphThreadCompleteHandler(registry: RalphRegistry, extensionToken: string): RequestHandler {
   return async (req, res) => {
     if (!authenticateSupportExtension(req, res, extensionToken)) return;
-    const parsed = z.string().uuid().safeParse(req.params.threadId);
+    const parsed = threadIdParamSchema.safeParse(req.params.threadId);
     if (!parsed.success) {
       res.status(400).json({ error: "Invalid RALPH thread id." });
       return;
@@ -2042,7 +2156,7 @@ export function ralphThreadCompleteHandler(registry: RalphRegistry, extensionTok
 export function ralphThreadActiveHandler(registry: RalphRegistry, extensionToken: string): RequestHandler {
   return async (req, res) => {
     if (!authenticateSupportExtension(req, res, extensionToken)) return;
-    const parsed = z.string().uuid().safeParse(req.params.threadId);
+    const parsed = threadIdParamSchema.safeParse(req.params.threadId);
     if (!parsed.success) {
       res.status(400).json({ error: "Invalid RALPH thread id." });
       return;
@@ -2064,7 +2178,7 @@ export function ralphThreadCheckHandler(
 ): RequestHandler {
   return async (req, res) => {
     if (!authenticateSupportExtension(req, res, extensionToken)) return;
-    const parsed = z.string().uuid().safeParse(req.params.threadId);
+    const parsed = threadIdParamSchema.safeParse(req.params.threadId);
     if (!parsed.success) {
       res.status(400).json({ error: "Invalid RALPH thread id." });
       return;
@@ -2097,12 +2211,22 @@ export function ralphSettingsPutHandler(registry: RalphRegistry, extensionToken:
     loopIntervalSeconds: ralphLoopIntervalSecondsSchema.optional(),
     minWorkedSeconds: ralphStoreSchema.shape.minWorkedSeconds.optional(),
     subagentProjectUrl: z.string().max(2048).nullable().optional(),
-  }).strict().refine((value) => value.loopIntervalSeconds !== undefined || value.minWorkedSeconds !== undefined || value.subagentProjectUrl !== undefined);
+    geminiAccounts: z.array(geminiAccountIndexSchema).min(1).max(20).optional(),
+    geminiModel: z.string().trim().min(1).max(60).optional(),
+    geminiThinkingLevel: geminiThinkingLevelSchema.optional(),
+  }).strict().refine((value) =>
+    value.loopIntervalSeconds !== undefined ||
+    value.minWorkedSeconds !== undefined ||
+    value.subagentProjectUrl !== undefined ||
+    value.geminiAccounts !== undefined ||
+    value.geminiModel !== undefined ||
+    value.geminiThinkingLevel !== undefined,
+  );
   return async (req, res) => {
     if (!authenticateSupportExtension(req, res, extensionToken)) return;
     const parsed = bodySchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: "Invalid Local Codex support settings." });
+      res.status(400).json({ error: "Invalid Control Support settings." });
       return;
     }
     try {
@@ -2115,10 +2239,17 @@ export function ralphSettingsPutHandler(registry: RalphRegistry, extensionToken:
       if (parsed.data.subagentProjectUrl !== undefined) {
         await registry.setSubagentProjectUrl(parsed.data.subagentProjectUrl);
       }
+      if (parsed.data.geminiAccounts !== undefined || parsed.data.geminiModel !== undefined || parsed.data.geminiThinkingLevel !== undefined) {
+        await registry.setGeminiSettings({
+          geminiAccounts: parsed.data.geminiAccounts,
+          geminiModel: parsed.data.geminiModel,
+          geminiThinkingLevel: parsed.data.geminiThinkingLevel,
+        });
+      }
       res.setHeader("Cache-Control", "no-store");
       res.json(await registry.settings());
     } catch (error) {
-      res.status(400).json({ error: error instanceof Error ? error.message : "Could not update Local Codex support settings." });
+      res.status(400).json({ error: error instanceof Error ? error.message : "Could not update Control Support settings." });
     }
   };
 }
@@ -2320,15 +2451,34 @@ export function threadObservationHandler(
   };
 }
 
-function agentPrompt(message: string, jobId: string, resultPath: string) {
+/** The worker is told in its prompt to use the connector; the composer is never driven to @-attach it. */
+export function connectorInstruction() {
+  const name = process.env.CHATGPT_WORKER_CONNECTOR_NAME ?? "Codex";
+  return `Use the ${JSON.stringify(name)} connector for all local work (terminal, files, and browser_* tools). Call its tools directly; the connector is already available to you.`;
+}
+
+function agentPrompt(message: string, jobId: string, resultPath: string, provider: AgentProvider = "chatgpt") {
+  const roleLabel = provider === "gemini" ? "Gemini worker" : provider === "claude-duet" ? "Claude Duet worker" : "ChatGPT worker";
+  const providerNotes = provider === "gemini"
+    ? [
+        "Use the local Control connector (terminal, files, and browser_* tools) directly for all local work.",
+        "If you approach Gemini's per-turn tool-call limit before publishing the report, summarize your current progress cleanly and end the turn with RALPH_STATUS: CONTINUE so the RALPH loop automatically sends Continue.",
+      ]
+    : provider === "claude-duet"
+      ? [
+          "Use the local Control connector (terminal, files, and browser_* tools) directly for all local work on this machine.",
+          "Other agents do not need to scrape messages from this Claude Duet channel: publishing the final report file below is the authoritative completion signal to the parent agent.",
+        ]
+      : [connectorInstruction()];
   return [
     message.trim(),
     "",
-    "ROLE: ChatGPT worker. The specification above is your complete assignment. The parent handles planning and implementation.",
-    "Execute this bounded assignment yourself. Use terminal for specified commands and this server's browser_* tools for browser work. Change files only when the specification authorizes it. Submit a blocker if the specification or access is insufficient. Do not delegate again. The service periodically resumes interrupted work until you publish the report.",
+    ...providerNotes,
+    `ROLE: ${roleLabel}. The specification above is your assignment. You own its result and may delegate a genuinely independent bounded subtask.`,
+    "Execute this bounded assignment yourself. Use terminal for specified commands and this server's browser_* tools for browser work. Change files only when the specification authorizes it. Submit a blocker if the specification or access is insufficient. You may delegate a bounded independent subtask with the CLI --parent-job-id or thread tool parentJobId using your job ID, but you must read and judge the child report. Avoid unnecessary recursive delegation. When using the ChatGPT thread tool, sync your own worker conversation before delegating. The service periodically resumes interrupted work until you publish the report.",
     `For browser work, save important evidence with browser_screenshot and jobId ${JSON.stringify(jobId)}. When recording is requested, start browser_recording before interacting, stop it before releasing the tab, and include the video path.`,
     "Inspect a fresh browser_snapshot before interacting and verify the observed result after each meaningful action. Never report an unperformed check as passed.",
-    "Write the report with the tested workspace and revision, each check's expected and observed result, pass or fail, reproduction steps, evidence paths, and any blocker. An unsuccessful test or missing login is a reportable result.",
+    "Begin the report with Outcome: passed, Outcome: failed, or Outcome: blocked. Then include the tested workspace and revision, each check's expected and observed result, pass or fail, reproduction steps, evidence paths, and any blocker. An unsuccessful test or missing login is a reportable result.",
     `When finished, write your complete report to ${JSON.stringify(resultPath + ".tmp")} with terminal, then rename that file to ${JSON.stringify(resultPath)}. The rename marks the assignment done and releases the waiting parent request.`,
     "Publish a report even if checks fail or access is blocked. Include observed progress and the exact blocker. After the rename succeeds, end the turn. No thread binding or completion tool is required.",
   ].join("\n");
@@ -2350,11 +2500,41 @@ export async function startSubagentJob(job: SubagentJob, message: string,
   try {
     await commands.ensureBrowser("threadMessaging", launchBrowser);
     if ((await jobs.job(job.jobId))?.state !== "pending") throw new Error("Task startup was cancelled.");
+    const provider: AgentProvider = job.provider ?? (job.requestedTargetUrl ? inferProviderFromUrl(job.requestedTargetUrl) : undefined) ?? "chatgpt";
+    const currentSettings = provider === "gemini" ? await registry.settings() : undefined;
+    const geminiAccount = provider === "gemini" && !job.requestedTargetUrl
+      ? (job.geminiAccount ?? await registry.nextGeminiAccount())
+      : undefined;
+    const geminiModel = provider === "gemini" && !job.requestedTargetUrl
+      ? (job.geminiModel ?? currentSettings?.geminiModel)
+      : undefined;
+    const geminiThinkingLevel = provider === "gemini" && !job.requestedTargetUrl
+      ? (job.geminiThinkingLevel ?? currentSettings?.geminiThinkingLevel)
+      : undefined;
+    const targetUrl = job.requestedTargetUrl ?? defaultStartUrlForProvider(provider, geminiAccount);
+    let createChannel = false;
+    if (provider === "claude-duet") {
+      try {
+        createChannel = parseConversationUrl(targetUrl).channelId === "main";
+      } catch {
+        createChannel = true;
+      }
+    }
+    const channelName = createChannel ? (job.channelName ?? defaultChannelNameForJob(job.jobId, message)) : undefined;
+    const stopBeforeSend = provider === "gemini" && Boolean(job.requestedTargetUrl) ? true : undefined;
     deliveryUncertain = true;
     const result = await commands.execute({
-      feature: "threadMessaging", kind: "send_message", targetUrl: "https://chatgpt.com/", temporary: true, taskJobId: job.jobId,
-      message: agentPrompt(message, job.jobId, job.resultPath),
-      connectorName: process.env.CHATGPT_WORKER_CONNECTOR_NAME ?? "Codex",
+      feature: "threadMessaging",
+      kind: "send_message",
+      targetUrl,
+      provider,
+      ...(provider === "chatgpt" && !job.requestedTargetUrl ? { temporary: true } : {}),
+      ...(createChannel ? { createChannel: true, channelName } : {}),
+      ...(stopBeforeSend ? { stopBeforeSend: true } : {}),
+      ...(geminiModel ? { geminiModel } : {}),
+      ...(geminiThinkingLevel ? { geminiThinkingLevel } : {}),
+      taskJobId: job.jobId,
+      message: agentPrompt(message, job.jobId, job.resultPath, provider),
     });
     if (!result.ok) {
       deliveryUncertain = result.deliveryUncertain ?? true;
@@ -2385,98 +2565,241 @@ export function registerChatGptAgents(
   commands: SupportCommandBus,
   bindings: ThreadBindingLookup,
   jobs: SubagentJobRegistry,
+  registry: RalphRegistry,
   preparer: ThreadPreparationCoordinator,
   launchBrowser: () => Promise<void>,
   ownerId: string,
 ) {
-  server.registerTool("start_thread", {
-    title: "Start thread",
-    description: "Create a new ChatGPT conversation only when the user explicitly requests a new thread. This creates no task job or parent callback. Do not use it for automatic delegation. Transport retries of the same request are deduplicated. Inspect uncertain delivery before making a new request.",
-    inputSchema: {
-      message: z.string().trim().min(1).max(190_000),
-      projectUrl: z.string().url().optional().describe("Optional ChatGPT project URL ending in /project."),
-    },
-    outputSchema: { conversationUrl: z.string().url() },
-    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
-  }, async ({ message, projectUrl }, extra) => {
-    const session = extra.mcpReq._meta?.["openai/session"];
-    const current = typeof session === "string" ? await bindings.binding({ ownerId, sessionId: session }) : undefined;
-    if (current && await jobs.isWorker(current.threadId)) {
-      return { isError: true, content: [{ type: "text", text: "Workers must execute their assignment and publish the report at its supplied path." }] };
-    }
-    try {
-      const targetUrl = projectUrl ? normalizeSubagentProjectUrl(projectUrl) : "https://chatgpt.com/";
-      const fingerprint = createHash("sha256").update(targetUrl).update("\0").update(message).digest("base64url");
-      return await replayToolRequest(`start_thread:${ownerId}:${String(session)}:${String(extra.mcpReq.id)}:${fingerprint}`, async () => {
-        await commands.ensureBrowser("threadMessaging", launchBrowser);
-        const result = await commands.execute({ feature: "threadMessaging", kind: "send_message", targetUrl, message });
-        if (!result.ok) throw new Error(result.error);
-        if (result.kind !== "send_message") throw new Error("Unexpected thread creation result.");
-        const { conversationUrl } = parseConversationUrl(result.result.conversationUrl);
-        preparer.markPrepared(conversationUrl);
-        return { content: [{ type: "text", text: conversationUrl }], structuredContent: { conversationUrl } };
-      });
-    } catch (error) {
-      return { isError: true, content: [{ type: "text", text: String(error) }] };
-    }
+  const success = (value: Record<string, unknown>): CallToolResult => ({
+    content: [{ type: "text", text: JSON.stringify(value) }],
+    structuredContent: value,
   });
-
-  server.registerTool("send_thread_message", {
-    title: "Send Thread Message",
-    description: "Send one message to an existing ChatGPT conversation only when the user explicitly requests that post. Transport retries of the same MCP request are deduplicated internally. This tool never creates a new thread. A rate limit known to occur before Send is clicked stays queued and may resume after cooldown with global send pacing. If a provider notice appears after Send is clicked, delivery is uncertain and the command is never replayed automatically; inspect the target before making a new send request.",
-    inputSchema: {
-      targetUrl: z.string().url().describe("Exact existing ChatGPT /c/... conversation URL."),
-      message: z.string().min(1).max(200_000).describe("Message to send to that conversation."),
-    },
-    outputSchema: { conversationUrl: z.string().url() },
-    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
-  }, async ({ targetUrl, message }, extra) => {
-    let normalizedTarget: string;
-    try {
-      normalizedTarget = parseConversationUrl(targetUrl).conversationUrl;
-    } catch (error) {
-      return {
-        isError: true,
-        content: [{ type: "text", text: error instanceof Error ? error.message : "Invalid ChatGPT conversation URL." }],
-      };
+  const errorResult = (error: unknown): CallToolResult => ({
+    isError: true, content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
+  });
+  const identitiesFor = async (session: string) => {
+    if (!session) throw new Error("This operation requires a ChatGPT conversation session.");
+    const current = await bindings.binding({ ownerId, sessionId: session });
+    return { current, identities: new Set([current?.threadId, "mcp:" + ownerId + ":" + session]) };
+  };
+  const authorizedJob = async (jobId: string, session: string) => {
+    const { identities } = await identitiesFor(session);
+    const all = await jobs.all();
+    const target = all.find(job => job.jobId === jobId);
+    if (!target) throw new Error("Task not found.");
+    let candidate: typeof target | undefined = target;
+    const visited = new Set<string>();
+    while (candidate && !visited.has(candidate.jobId)) {
+      if (identities.has(candidate.parentThreadId) ||
+          (candidate.childThreadId && identities.has(candidate.childThreadId))) return target;
+      visited.add(candidate.jobId);
+      candidate = all.find(job => job.childThreadId === candidate?.parentThreadId);
     }
+    throw new Error("This task does not belong to the current conversation.");
+  };
+  const describeJob = async (jobId: string) => {
+    const job = await jobs.job(jobId);
+    if (!job) throw new Error("Task not found.");
+    const result = job.state === "complete" ? await readFile(job.resultPath, "utf8") : undefined;
+    return {
+      jobId: job.jobId,
+      state: job.state,
+      outcome: job.outcome ?? "unreported",
+      parentThreadId: job.parentThreadId,
+      conversationUrl: job.childConversationUrl ?? null,
+      resultPath: job.resultPath,
+      result: result ?? null,
+      preparationError: job.preparationError ?? null,
+      deliveryUncertain: job.deliveryUncertain ?? false,
+      stopping: job.stopping ?? false,
+    };
+  };
+  const stopJob = async (jobId: string) => {
+    const job = await jobs.requestStop(jobId);
+    if (job.state === "complete") {
+      return success({ ...(await describeJob(jobId)), stopRequested: false });
+    }
+    if (job.childConversationUrl) {
+      await commands.ensureBrowser("threadMessaging", launchBrowser);
+      const stopped = await commands.execute({ feature: "threadMessaging",
+        kind: "stop_thread", targetUrl: job.childConversationUrl });
+      if (!stopped.ok) throw new Error("The worker is not confirmed stopped: " + stopped.error);
+    }
+    await jobs.cancel(jobId);
+    if (!job.childConversationUrl) commands.cancelTaskStartup(jobId);
+    if (job.childThreadId) {
+      commands.cancelThreadAutomation(job.childThreadId);
+      await registry.recordComplete(job.childThreadId);
+    }
+    return success({ ...(await describeJob(jobId)), stopRequested: true,
+      remoteStop: job.childConversationUrl ? "acknowledged" : "unknown" });
+  };
 
-    const fingerprint = createHash("sha256")
-      .update(normalizedTarget)
-      .update("\0")
-      .update(message)
-      .digest("base64url");
+  server.registerTool("thread", {
+    title: "Control Multi-Agent Thread",
+    description: "Unified multi-provider conversation and delegation tool for ChatGPT, Google Gemini, and Claude Duet via Control Support. Actions: create a new thread or Claude Duet channel, delegate a tracked worker job (with automatic report-file completion and RALPH continuation on Gemini/ChatGPT), message an existing thread/channel (Gemini automatically stops active generation before sending), inspect status, wait up to 25s for a job report, or stop a running thread/job. Transport retries of the same MCP request are deduplicated; inspect status after an uncertain delivery instead of sending again. A report marked complete is not automatically passed; always verify the report evidence.",
+    inputSchema: {
+      action: z.enum(["create", "delegate", "message", "inspect", "wait", "stop"]).describe("Workflow action to perform."),
+      provider: providerSchema.optional().describe("Target web app: chatgpt (default), gemini, or claude-duet."),
+      message: z.string().min(1).max(190_000).optional().describe("Prompt or task specification to send."),
+      targetUrl: z.string().url().optional().describe("Existing ChatGPT, Gemini (/app/<id>), or Claude Duet (/duet or /duet/chan_<id>) URL."),
+      projectUrl: z.string().url().optional().describe("Optional ChatGPT project URL when action=create and provider=chatgpt."),
+      channelName: z.string().min(1).max(120).optional().describe("Channel name to create when targeting claude-duet."),
+      createChannel: z.boolean().optional().describe("For claude-duet create/message: create a new channel before sending (delegated claude-duet jobs auto-create a channel by default)."),
+      geminiAccount: geminiAccountIndexSchema.optional().describe("Optional Google account index (/u/<n>) for Gemini. Omit to round-robin across configured Gemini accounts."),
+      geminiModel: z.string().min(1).max(60).optional().describe("Optional Gemini model name to select before sending (defaults to configured model, e.g. Neon)."),
+      geminiThinkingLevel: geminiThinkingLevelSchema.optional().describe("Optional Gemini thinking level (low, medium, high; defaults to high)."),
+      jobId: z.string().uuid().optional().describe("Tracked task job UUID for inspect, wait, or stop."),
+      parentJobId: z.string().uuid().optional().describe("Assigned parent job UUID when a worker delegates a bounded subtask."),
+      requestId: z.string().min(1).max(100).optional().describe("Idempotent retry identifier for delegate."),
+      waitSeconds: z.number().int().min(1).max(25).optional().describe("Seconds to wait when action=wait (default 20, max 25)."),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+  }, async (args, extra): Promise<CallToolResult> => {
     const session = typeof extra.mcpReq._meta?.["openai/session"] === "string"
-      ? extra.mcpReq._meta["openai/session"]
-      : "";
-    const replayKey = `send_thread_message:${ownerId}:${session}:${String(extra.mcpReq.id)}:${fingerprint}`;
-    return await replayToolRequest(replayKey, async (): Promise<CallToolResult> => {
-      try {
-        await commands.ensureBrowser("threadMessaging", launchBrowser);
-        const result = await commands.execute({
-          feature: "threadMessaging",
-          kind: "send_message",
-          targetUrl: normalizedTarget,
-          message,
+      ? extra.mcpReq._meta["openai/session"] : "";
+    const requestKey = ownerId + ":" + session + ":" + String(extra.mcpReq.id);
+    try {
+      if (args.action === "create") {
+        if (!args.message) throw new Error("create requires message.");
+        const current = session ? await bindings.binding({ ownerId, sessionId: session }) : undefined;
+        if (current && await jobs.isWorker(current.threadId)) {
+          throw new Error("Worker conversations must delegate tracked subtasks instead of creating untracked standalone threads.");
+        }
+        const provider: AgentProvider = args.provider ?? "chatgpt";
+        const createChannel = provider === "claude-duet" ? (args.createChannel ?? Boolean(args.channelName)) : false;
+        const channelName = createChannel ? (args.channelName ?? defaultChannelNameForJob(randomUUID(), args.message)) : undefined;
+        const fingerprint = createHash("sha256").update(provider).update("\0").update(args.projectUrl ?? "").update("\0").update(String(args.geminiAccount ?? "")).update("\0").update(channelName ?? "").update("\0").update(args.message).digest("base64url");
+        return await replayToolRequest("thread:create:" + requestKey + ":" + fingerprint, async () => {
+          const currentSettings = provider === "gemini" ? await registry.settings() : undefined;
+          const geminiAccount = provider === "gemini" ? (args.geminiAccount ?? await registry.nextGeminiAccount()) : undefined;
+          const geminiModel = provider === "gemini" ? (args.geminiModel ?? currentSettings?.geminiModel) : undefined;
+          const geminiThinkingLevel = provider === "gemini" ? (args.geminiThinkingLevel ?? currentSettings?.geminiThinkingLevel) : undefined;
+          const targetUrl = args.projectUrl && provider === "chatgpt"
+            ? normalizeSubagentProjectUrl(args.projectUrl)
+            : defaultStartUrlForProvider(provider, geminiAccount);
+          await commands.ensureBrowser("threadMessaging", launchBrowser);
+          const result = await commands.execute({ feature: "threadMessaging", kind: "send_message",
+            targetUrl, provider,
+            ...(createChannel ? { createChannel: true, channelName } : {}),
+            ...(geminiModel ? { geminiModel } : {}),
+            ...(geminiThinkingLevel ? { geminiThinkingLevel } : {}),
+            message: args.message! });
+          if (!result.ok) throw new Error(result.error);
+          if (result.kind !== "send_message") throw new Error("Unexpected thread creation result.");
+          const { conversationUrl } = parseConversationUrl(result.result.conversationUrl);
+          preparer.markPrepared(conversationUrl);
+          await registry.register(conversationUrl, { manual: true, checkForCompletion: false,
+            createdBySession: ownerId + ":" + session });
+          return success({ conversationUrl });
         });
-        if (!result.ok) throw new Error(result.error);
-        if (result.kind !== "send_message") throw new Error("Thread messaging received the wrong support command result.");
-        const conversation = parseConversationUrl(result.result.conversationUrl);
-        const structuredContent = { conversationUrl: conversation.conversationUrl };
-        return {
-          content: [{ type: "text", text: conversation.conversationUrl }],
-          structuredContent,
-        };
-      } catch (error) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: error instanceof Error ? error.message : "ChatGPT thread messaging failed." }],
-        };
       }
-    });
-  });
 
+      if (args.action === "message") {
+        if (!args.targetUrl || !args.message) throw new Error("message requires targetUrl and message.");
+        const parsedTarget = parseConversationUrl(args.targetUrl);
+        const target = parsedTarget.conversationUrl;
+        const stopBeforeSend = parsedTarget.provider === "gemini" ? true : undefined;
+        const fingerprint = createHash("sha256").update(target).update("\0").update(args.message).digest("base64url");
+        return await replayToolRequest("thread:message:" + requestKey + ":" + fingerprint, async () => {
+          await commands.ensureBrowser("threadMessaging", launchBrowser);
+          const result = await commands.execute({ feature: "threadMessaging", kind: "send_message",
+            targetUrl: target, provider: parsedTarget.provider, ...(stopBeforeSend ? { stopBeforeSend: true } : {}), message: args.message! });
+          if (!result.ok) throw new Error(result.error);
+          if (result.kind !== "send_message") throw new Error("Unexpected message result.");
+          return success({ conversationUrl: parseConversationUrl(result.result.conversationUrl).conversationUrl });
+        });
+      }
+
+      if (args.action === "delegate") {
+        if (!args.message) throw new Error("delegate requires an assignment in message.");
+        if (!args.parentJobId && !session) {
+          throw new Error("delegate requires a bound conversation session or a parentJobId supplied to a worker.");
+        }
+        const bound = session ? await bindings.binding({ ownerId, sessionId: session }) : undefined;
+        if (args.parentJobId) {
+          if (!bound) throw new Error("Sync the worker conversation before delegating with parentJobId.");
+          const parentJob = await jobs.job(args.parentJobId);
+          if (!parentJob || parentJob.childThreadId !== bound.threadId) {
+            throw new Error("parentJobId must belong to the current bound worker conversation.");
+          }
+        }
+        const threadId = bound?.threadId ?? "mcp:" + ownerId + ":" + session;
+        const requestId = args.requestId ?? String(extra.mcpReq.id) + ":" +
+          createHash("sha256").update(args.message).digest("hex").slice(0, 16);
+        const requestedTargetUrl = args.targetUrl ? parseConversationUrl(args.targetUrl).conversationUrl : undefined;
+        const delegateProvider: AgentProvider = args.provider ?? (requestedTargetUrl ? inferProviderFromUrl(requestedTargetUrl) : undefined) ?? "chatgpt";
+        const job = await jobs.create({
+          threadId, conversationUrl: bound?.conversationUrl, parentJobId: args.parentJobId,
+          requestId, promptHash: createHash("sha256").update(args.message).digest("hex"),
+          prompt: args.message, provider: delegateProvider, channelName: args.channelName, requestedTargetUrl,
+          geminiAccount: args.geminiAccount, geminiModel: args.geminiModel, geminiThinkingLevel: args.geminiThinkingLevel,
+        });
+        if (!job.reused) {
+          void startSubagentJob(job, args.message, { commands, jobs, registry, preparer, launchBrowser })
+            .catch((cause: unknown) => console.error("[threads] Task startup failed:", cause));
+        }
+        return success({ jobId: job.jobId, state: job.state, outcome: job.outcome ?? "unreported",
+          conversationUrl: job.childConversationUrl ?? null, resultPath: job.resultPath,
+          preparationError: job.preparationError ?? null, reused: job.reused });
+      }
+
+      if (args.action === "inspect" || args.action === "wait") {
+        if (args.jobId) {
+          await authorizedJob(args.jobId, session);
+          if (args.action === "wait") {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), (args.waitSeconds ?? 20) * 1_000);
+            try { await jobs.waitForResult(args.jobId, controller.signal, true); }
+            catch (cause) {
+              if (!controller.signal.aborted) throw cause;
+            } finally { clearTimeout(timer); }
+          }
+          return success(await describeJob(args.jobId));
+        }
+        if (args.action === "wait") throw new Error("wait requires jobId.");
+        if (!args.targetUrl) throw new Error("inspect requires jobId or targetUrl.");
+        const conversationUrl = parseConversationUrl(args.targetUrl).conversationUrl;
+        await commands.ensureBrowser("threadMessaging", launchBrowser);
+        const inspection = await commands.execute({ feature: "threadMessaging",
+          kind: "inspect_thread", conversationUrl });
+        if (!inspection.ok) throw new Error(inspection.error);
+        if (inspection.kind !== "inspect_thread") throw new Error("Unexpected inspection result.");
+        return success({ conversationUrl, status: inspection.result.status });
+      }
+
+      if (args.action === "stop") {
+        if (args.jobId) {
+          await authorizedJob(args.jobId, session);
+          return await stopJob(args.jobId);
+        }
+        if (!args.targetUrl) throw new Error("stop requires jobId or targetUrl.");
+        const targetUrl = parseConversationUrl(args.targetUrl).conversationUrl;
+        const { current } = await identitiesFor(session);
+        const ownedManual = (await registry.threads()).some(thread =>
+          thread.conversationUrl === targetUrl && thread.createdBySession === ownerId + ":" + session);
+        const child = (await jobs.all()).find(job => job.childConversationUrl === targetUrl);
+        let ownsChild = false;
+        if (child) {
+          try { await authorizedJob(child.jobId, session); ownsChild = true; }
+          catch { ownsChild = false; }
+        }
+        if (current?.conversationUrl !== targetUrl && !ownedManual && !ownsChild) {
+          throw new Error("Cannot stop a conversation outside the current conversation's owned tasks or created threads.");
+        }
+        if (child && ownsChild) return await stopJob(child.jobId);
+        await commands.ensureBrowser("threadMessaging", launchBrowser);
+        const stopped = await commands.execute({ feature: "threadMessaging", kind: "stop_thread", targetUrl });
+        if (!stopped.ok) throw new Error(stopped.error);
+        return success({ conversationUrl: targetUrl, status: "stopped" });
+      }
+      throw new Error("Unsupported action.");
+    } catch (error) {
+      return errorResult(error);
+    }
+  });
 }
+
 
 export class SubagentResultController {
   private readonly inFlight = new Set<string>();
@@ -2508,7 +2831,7 @@ export class SubagentResultController {
       }
       await this.jobs.collectReport(job.jobId).catch((error: unknown) => console.error("[tasks] Report read failed:", error));
       if ((await this.jobs.job(job.jobId))?.state !== "pending") continue;
-      if (job.paused || (job.childThreadId && this.commands.isThreadPaused(job.childThreadId)) || job.preparationError || !job.childConversationUrl || this.commands.automationPausedUntil() || this.commands.messageCooldownUntil()) continue;
+      if (job.paused || job.stopping || (job.childThreadId && await this.jobs.blocksContinuation(job.childThreadId)) || (job.childThreadId && this.commands.isThreadPaused(job.childThreadId)) || job.preparationError || !job.childConversationUrl || this.commands.automationPausedUntil() || this.commands.messageCooldownUntil()) continue;
       if (this.inFlight.has(job.jobId) || (this.inspectionAfter.get(job.jobId) ?? Date.parse(job.createdAt) + intervalMs) > now) continue;
       this.inFlight.add(job.jobId);
       void this.inspectUnreportedWorker(job.jobId, job.childConversationUrl).catch((error: unknown) => {
@@ -2526,15 +2849,21 @@ export class SubagentResultController {
 
   private async inspectUnreportedWorker(jobId: string, conversationUrl: string) {
     await this.commands.ensureBrowser("threadMessaging", this.launchBrowser);
-    const inspection = await this.commands.execute({ feature: "threadMessaging", kind: "inspect_thread", conversationUrl });
-    if (!inspection.ok) throw new Error(inspection.error);
-    if (inspection.kind !== "inspect_thread") throw new Error("Unexpected worker inspection result.");
-    if (inspection.result.status !== "idle") return;
+    const provider = parseConversationUrl(conversationUrl).provider;
+    if (provider !== "claude-duet") {
+      const inspection = await this.commands.execute({ feature: "threadMessaging", kind: "inspect_thread", conversationUrl });
+      if (!inspection.ok) throw new Error(inspection.error);
+      if (inspection.kind !== "inspect_thread") throw new Error("Unexpected worker inspection result.");
+      if (inspection.result.status !== "idle") return;
+    }
     await this.jobs.collectReport(jobId);
     const current = await this.jobs.job(jobId);
-    if (current?.state !== "pending" || current.paused || (current.childThreadId && this.commands.isThreadPaused(current.childThreadId))) return;
+    if (current?.state !== "pending" || current.paused || current.stopping ||
+        (current.childThreadId && await this.jobs.blocksContinuation(current.childThreadId)) ||
+        (current.childThreadId && this.commands.isThreadPaused(current.childThreadId))) return;
     const resumed = await this.commands.execute({
-      feature: "threadMessaging", kind: "send_message", targetUrl: conversationUrl,
+      feature: "threadMessaging", kind: "send_message", targetUrl: conversationUrl, provider,
+      ...(provider === "gemini" ? { stopBeforeSend: true } : {}),
       message: `Resume your existing assignment from its current state. Do not repeat completed checks. If work remains, continue it. If you are finished or blocked, publish your complete report, including observed failures and blockers. Write it to ${JSON.stringify(current.resultPath + ".tmp")}, then rename it to ${JSON.stringify(current.resultPath)}. The report file is the completion signal.`,
     });
     if (!resumed.ok) throw new Error(resumed.error);

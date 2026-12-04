@@ -12,7 +12,7 @@ import { chromium } from "playwright-core";
 import { createBrowserService } from "../dist/browser.js";
 import { launchChrome } from "../dist/browser-launch.js";
 
-const temporaryRoot = await mkdtemp(path.join(os.tmpdir(), "win-codex-browser-test-"));
+const temporaryRoot = await mkdtemp(path.join(os.tmpdir(), "control-browser-test-"));
 const uploadPath = path.join(temporaryRoot, "upload.txt");
 await writeFile(uploadPath, "browser upload test", "utf8");
 const secondUploadPath = path.join(temporaryRoot, "second-upload.txt");
@@ -21,8 +21,31 @@ const uploadDirectory = path.join(temporaryRoot, "folder-uploads");
 await mkdir(path.join(uploadDirectory, "nested"), { recursive: true });
 await writeFile(path.join(uploadDirectory, "a.txt"), "folder root", "utf8");
 await writeFile(path.join(uploadDirectory, "nested", "b.txt"), "folder nested", "utf8");
+let foreignExtensionId;
 
 const testServer = http.createServer((request, response) => {
+  if (request.url?.startsWith("/foreign-frame")) {
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    response.end(`<!doctype html><title>Extension frame</title><h1>Host page</h1>
+      <label>Name <input id="host-name"></label>
+      <button id="host-save" onclick="document.querySelector('#host-result').textContent=document.querySelector('#host-name').value">Save</button>
+      <p id="host-result"></p>
+      <button id="host-hidden" style="display:none">Hidden target</button>
+      <a id="host-next" href="/second">Leave restricted page</a>
+      <input id="host-check" type="checkbox">
+      <textarea id="host-multiline"></textarea>
+      <select id="host-select"><option value="a">Alpha</option><option value="b">Beta</option></select>
+      <input id="host-upload" type="file" onchange="document.querySelector('#host-file').textContent=this.files[0].name">
+      <p id="host-file"></p>
+      <form onsubmit="event.preventDefault();document.querySelector('#host-form-result').textContent='Submitted: '+this.elements.entry.value+' intent='+new FormData(this,event.submitter).get('intent')">
+        <input id="host-form-entry" name="entry"><button type="submit" name="intent" value="sign-in">Submit form</button>
+      </form><p id="host-form-result"></p>
+      <button id="host-open-dialog" onclick="document.querySelector('#host-dialog').showModal()">Open dialog</button>
+      <dialog id="host-dialog"><button id="host-dialog-inside">Inside dialog</button></dialog>
+      <div id="host-rich" contenteditable="true"><b>Existing formatting</b></div>
+      <iframe src="chrome-extension://${foreignExtensionId}/frame.html"></iframe>`);
+    return;
+  }
   if (request.url === "/receive" && request.method === "POST") {
     const chunks = [];
     request.on("data", chunk => chunks.push(chunk));
@@ -123,6 +146,15 @@ try {
   const extensionDirectory = path.join(dataDirectory, "browser-extension");
 
   const executablePath = await findBrowserExecutable();
+  const foreignExtensionDirectory = path.join(temporaryRoot, "foreign-extension");
+  await mkdir(foreignExtensionDirectory);
+  await writeFile(path.join(foreignExtensionDirectory, "manifest.json"), JSON.stringify({
+    manifest_version: 3, name: "Foreign frame fixture", version: "1.0",
+    background: { service_worker: "foreign.js" },
+    web_accessible_resources: [{ resources: ["frame.html"], matches: ["<all_urls>"] }],
+  }));
+  await writeFile(path.join(foreignExtensionDirectory, "foreign.js"), "console.log('Foreign frame fixture ready');");
+  await writeFile(path.join(foreignExtensionDirectory, "frame.html"), "<!doctype html><title>Foreign extension</title><p>Private extension frame</p>");
   let launchAttempts = 0;
   let failLaunch = true;
   const launchBrowser = async () => {
@@ -136,8 +168,8 @@ try {
       headless: false,
       args: [
         "--mute-audio",
-        `--disable-extensions-except=${extensionDirectory}`,
-        `--load-extension=${extensionDirectory}`,
+        `--disable-extensions-except=${extensionDirectory},${foreignExtensionDirectory}`,
+        `--load-extension=${extensionDirectory},${foreignExtensionDirectory}`,
         `--remote-debugging-port=${debuggingPort}`,
       ],
     });
@@ -160,6 +192,165 @@ try {
   assert.equal(launchAttempts, 2, "a failed launch must be retryable and successful calls must share startup");
   const startupTabs = [startupA.snapshot.tabId, startupB.snapshot.tabId];
   assert.notEqual(...startupTabs);
+  const foreignWorker = context.serviceWorkers().find(worker => worker.url().endsWith("/foreign.js"))
+    ?? await context.waitForEvent("serviceworker", { predicate: worker => worker.url().endsWith("/foreign.js") });
+  foreignExtensionId = new URL(foreignWorker.url()).host;
+  const host = await service.open({ url: `${baseUrl}/foreign-frame`, active: false });
+  const hostTabId = host.snapshot.tabId;
+  const hostPage = context.pages().find(page => page.url() === `${baseUrl}/foreign-frame`);
+  await hostPage.evaluate(() => setTimeout(() => {
+    const button = document.createElement('button');
+    button.id = 'host-late';
+    button.textContent = 'Delayed button';
+    button.onclick = () => document.body.append('Delayed action completed');
+    document.body.append(button);
+  }, 11000));
+  const delayedHost = await service.action({ tabId: hostTabId, action: 'click', locator: 'css=#host-late', timeoutMs: 15000 });
+  assert.match(delayedHost.snapshot.visibleText, /Delayed action completed/,
+    'a bounded content action must not hit an unrelated shorter bridge timeout');
+  await assert.rejects(service.action({ tabId: hostTabId, action: 'wait', locator: 'css=#host-hidden', timeoutMs: 100 }), /did not become ready/);
+  assert.equal(host.snapshot.controlMode, "page");
+  assert.match(host.snapshot.visibleText, /Host page/);
+  assert.doesNotMatch(host.snapshot.visibleText, /Private extension frame/,
+    "page control must not read another extension's protected document");
+  await service.action({ tabId: hostTabId, action: "type", locator: "css=#host-name", text: "QA page control" });
+  const savedHost = await service.action({ tabId: hostTabId, action: "click", locator: "css=#host-save" });
+  assert.match(savedHost.snapshot.visibleText, /QA page control/);
+  await service.action({ tabId: hostTabId, action: "check", locator: "css=#host-check", checked: true });
+  const selectedHost = await service.action({ tabId: hostTabId, action: "select", locator: "css=#host-select", values: ["b"] });
+  assert.equal(selectedHost.snapshot.interactiveElements.find(element => element.locator === "css=#host-check")?.checked, true);
+  assert.equal(selectedHost.snapshot.interactiveElements.find(element => element.locator === "css=#host-select")?.value, "b");
+  const toggledHost = await service.action({ tabId: hostTabId, action: 'press', locator: 'css=#host-check', key: 'Space' });
+  assert.equal(toggledHost.snapshot.interactiveElements.find(element => element.locator === 'css=#host-check')?.checked, false);
+  await service.action({ tabId: hostTabId, action: 'type', locator: 'css=#host-multiline', text: 'First line' });
+  const multilineHost = await service.action({ tabId: hostTabId, action: 'press', locator: 'css=#host-multiline', key: 'Enter' });
+  assert.equal(multilineHost.snapshot.interactiveElements.find(element => element.locator === 'css=#host-multiline')?.value, 'First line\n');
+  await service.action({ tabId: hostTabId, action: "type", locator: "css=#host-form-entry", text: "Login fixture" });
+  await service.action({ tabId: hostTabId, action: "press", locator: "css=#host-form-entry", key: "Home" });
+  await service.action({ tabId: hostTabId, action: "press", locator: "css=#host-form-entry", key: "ArrowRight" });
+  const caretHost = await service.action({ tabId: hostTabId, action: "press", locator: "css=#host-form-entry", key: "x" });
+  assert.equal(caretHost.snapshot.interactiveElements.find(element => element.locator === 'css=#host-form-entry')?.value, 'Lxogin fixture');
+  await service.action({ tabId: hostTabId, action: "press", locator: "css=#host-form-entry", key: "Backspace" });
+  await service.action({ tabId: hostTabId, action: "press", locator: "css=#host-form-entry", key: "End" });
+  await service.action({ tabId: hostTabId, action: "press", locator: "css=#host-form-entry", key: "x" });
+  await service.action({ tabId: hostTabId, action: "press", locator: "css=#host-form-entry", key: "Backspace" });
+  const submittedHost = await service.action({ tabId: hostTabId, action: "press", locator: "css=#host-form-entry", key: "Enter" });
+  assert.match(submittedHost.snapshot.visibleText, /Submitted: Login fixture intent=sign-in/);
+  await service.action({ tabId: hostTabId, action: 'click', locator: 'css=#host-open-dialog' });
+  await service.action({ tabId: hostTabId, action: 'press', locator: 'css=#host-dialog-inside', key: 'Escape' });
+  assert.equal(await hostPage.locator('#host-dialog').evaluate(dialog => dialog.open), false,
+    'Escape must close the native modal');
+  await hostPage.locator('#host-dialog').evaluate(dialog => {
+    dialog.addEventListener('cancel', event => event.preventDefault(), { once: true });
+  });
+  await service.action({ tabId: hostTabId, action: 'click', locator: 'css=#host-open-dialog' });
+  await service.action({ tabId: hostTabId, action: 'press', locator: 'css=#host-dialog-inside', key: 'Escape' });
+  assert.equal(await hostPage.locator('#host-dialog').evaluate(dialog => dialog.open), true,
+    'Escape must respect a cancelled dialog close request');
+  await service.action({ tabId: hostTabId, action: 'press', locator: 'css=#host-dialog-inside', key: 'Escape' });
+  await hostPage.evaluate(() => {
+    for (const name of ['front', 'back']) {
+      const dialog = document.createElement('dialog');
+      dialog.id = `host-${name}-dialog`;
+      dialog.innerHTML = `<button id="host-${name}-inside">${name}</button>`;
+      document.body.append(dialog);
+    }
+    document.querySelector('#host-back-dialog').showModal();
+    document.querySelector('#host-front-dialog').showModal();
+  });
+  await service.action({ tabId: hostTabId, action: 'press', locator: 'css=#host-front-inside', key: 'Escape' });
+  assert.deepEqual(await hostPage.evaluate(() => ({
+    front: document.querySelector('#host-front-dialog').open,
+    back: document.querySelector('#host-back-dialog').open,
+  })), { front: false, back: true }, 'Escape must close the active modal regardless of DOM order');
+  await service.action({ tabId: hostTabId, action: 'press', locator: 'css=#host-back-inside', key: 'Escape' });
+  await hostPage.locator('#host-rich').evaluate(editor => {
+    editor.focus();
+    const range = document.createRange();
+    range.selectNodeContents(editor);
+    range.collapse(false);
+    const selection = document.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+  });
+  await service.action({ tabId: hostTabId, action: 'type', locator: 'css=#host-rich', text: ' appended', clear: false });
+  assert.equal(await hostPage.locator('#host-rich').innerText(), 'Existing formatting appended');
+  assert.equal(await hostPage.locator('#host-rich b').count(), 1,
+    'appending rich text must preserve the existing markup');
+  await service.action({ tabId: hostTabId, action: 'type', locator: 'css=#host-rich', text: 'Replacement' });
+  assert.equal(await hostPage.locator('#host-rich').innerText(), 'Replacement');
+  await service.action({ tabId: hostTabId, action: 'select', locator: 'css=#host-select', values: ['a'] });
+  const arrowHost = await service.action({ tabId: hostTabId, action: 'press', locator: 'css=#host-select', key: 'ArrowDown' });
+  assert.equal(arrowHost.snapshot.interactiveElements.find(element => element.locator === 'css=#host-select')?.value, 'b');
+  await assert.rejects(service.upload({ tabId: hostTabId, locator: "css=#host-save", files: [uploadPath] }), /actual file input/);
+  const uploadedHost = await service.upload({ tabId: hostTabId, locator: "css=#host-upload", files: [uploadPath] });
+  assert.match(uploadedHost.snapshot.visibleText, /upload.txt/);
+  const hostScreenshot = await service.screenshot({ tabId: hostTabId });
+  assert.equal(Buffer.from(hostScreenshot.data, "base64").toString("ascii", 1, 4), "PNG");
+  const repeatedHostScreenshot = await service.snapshot(hostTabId, true);
+  assert.ok(repeatedHostScreenshot.screenshotData, "consecutive page captures must respect Chrome's capture quota");
+  await assert.rejects(service.evaluate(hostTabId, "document.body.innerText"), /Arbitrary JavaScript evaluation is unavailable/);
+  await assert.rejects(service.screenshot({ tabId: hostTabId, fullPage: true }), /require Chrome debugger access/);
+  assert.equal(await context.pages().find(page => page.url() === `${baseUrl}/foreign-frame`).locator('iframe').count(), 1,
+    "page control must preserve the protected iframe rather than remove it");
+  const reloadedHost = await service.action({ tabId: hostTabId, action: "reload" });
+  assert.equal(reloadedHost.snapshot.controlMode, "page");
+  await service.action({ tabId: hostTabId, action: 'click', locator: 'css=#host-next' });
+  const naturalHost = await service.snapshot(hostTabId, false);
+  assert.equal(naturalHost.snapshot.controlMode, 'debugger', 'page-initiated navigation must restore full debugger control');
+  await service.evaluate(hostTabId, 'document.title');
+  await service.releaseTab(hostTabId);
+
+  for (const boundary of ['release', 'disconnect']) {
+  const releasedPage = context.pages()[0];
+  await releasedPage.goto(`${baseUrl}/foreign-frame?cancel=${boundary}`);
+  const releasedTab = (await service.listTabs()).find(tab => tab.url === releasedPage.url());
+  const claimedRelease = await service.claimTab({ tabId: releasedTab.id, title: releasedTab.title, url: releasedTab.url });
+  assert.equal(claimedRelease.tab.ownership, 'claimed', 'cancellation fixture must be a user page');
+  await service.snapshot(releasedTab.id, false);
+  await releasedPage.evaluate(() => setTimeout(() => {
+    const button = document.createElement('button');
+    button.id = 'released-late';
+    button.textContent = 'Released late action';
+    button.onclick = () => document.body.append('RELEASED ACTION FIRED');
+    document.body.append(button);
+  }, 1800));
+  const releasedAction = service.action({ tabId: releasedTab.id, action: 'click', locator: 'css=#released-late', timeoutMs: 3000 });
+  void releasedAction.catch(() => undefined);
+  await new Promise(resolve => setTimeout(resolve, 100));
+  if (boundary === 'release') await service.releaseTab(releasedTab.id);
+  else await closeExtensionServiceWorker(debuggingPort);
+  await assert.rejects(releasedAction);
+  await new Promise(resolve => setTimeout(resolve, 2000));
+  assert.equal(releasedPage.isClosed(), false, `${boundary} must preserve a claimed user page`);
+  assert.doesNotMatch(await releasedPage.locator('body').innerText(), /RELEASED ACTION FIRED/,
+    `${boundary} must cancel a pending content action before its target appears`);
+  if (boundary === 'disconnect') {
+    await service.listTabs();
+    await service.releaseTab(releasedTab.id);
+  }
+  await releasedPage.goto('about:blank');
+  }
+  await service.action({ tabId: startupTabs[0], action: "navigate", url: `${baseUrl}/foreign-frame` });
+  const recoveredHost = await service.action({ tabId: startupTabs[0], action: "navigate", url: baseUrl });
+  assert.equal(recoveredHost.snapshot.controlMode, "debugger", "leaving a restricted page must restore full debugger control");
+  const blankTab = await service.open({ active: false });
+  assert.equal(blankTab.snapshot.url, "about:blank", "opening without a URL must create a controllable blank page");
+  await service.releaseTab(blankTab.snapshot.tabId);
+  await assert.rejects(service.download({
+    action: "trigger", tabId: startupTabs[0], locator: "css=#missing-download", timeoutMs: 100,
+  }), /not visible|download did not start/);
+  const recoveredDownload = await service.download({ action: "trigger", tabId: startupTabs[0], locator: "css=#download" });
+  assert.equal(await readFile(recoveredDownload.download.filename, "utf8"), "browser download test");
+  await assert.rejects(service.upload({
+    tabId: startupTabs[0], locator: "css=#missing-file-input", files: [uploadPath], timeoutMs: 100,
+  }), /not visible|file chooser did not open/);
+  await assert.rejects(service.upload({
+    tabId: startupTabs[0], locator: "css=#double", files: [uploadPath], timeoutMs: 100,
+  }), /file chooser did not open/);
+  await service.upload({ tabId: startupTabs[0], locator: "css=#upload", files: [uploadPath] });
+  await service.upload({ tabId: startupTabs[0], locator: "css=#upload-button", files: [uploadPath] });
+  assert.equal((await service.evaluate(startupTabs[0], "document.querySelector('#upload').files[0].name")).value, "upload.txt");
   const tabsBeforeReuse = (await service.listTabs()).map(tab => tab.id).sort();
   await launchChrome({ executablePath, userDataDirectory: path.join(temporaryRoot, "profile") });
   await new Promise(resolve => setTimeout(resolve, 500));
@@ -242,7 +433,7 @@ try {
     throw error;
   }
   assert.equal((await service.listTabs()).find(tab => tab.id === voiceTab.id).ownership, "user", "audio discovery does not claim the user's Voice tab");
-  const voiceWorker = context.serviceWorkers()[0];
+  const voiceWorker = context.serviceWorkers().find(worker => worker.url().endsWith("/service-worker.js"));
   await voiceWorker.evaluate(() => {
     globalThis.voiceOriginalSendCommand = chrome.debugger.sendCommand.bind(chrome.debugger);
     chrome.debugger.sendCommand = (target, method, params) => method === "Runtime.queryObjects"
@@ -522,7 +713,7 @@ try {
   await service?.close().catch(() => undefined);
   await new Promise((resolve) => testServer.close(() => resolve()));
   const relativeTemp = path.relative(os.tmpdir(), temporaryRoot);
-  assert.ok(relativeTemp.startsWith("win-codex-browser-test-") && !relativeTemp.includes(path.sep));
+  assert.ok(relativeTemp.startsWith("control-browser-test-") && !relativeTemp.includes(path.sep));
   await rm(temporaryRoot, { recursive: true, force: true });
 }
 
@@ -576,7 +767,7 @@ async function closeExtensionServiceWorker(debuggingPort) {
     "Chrome debugging endpoint",
   );
   const serviceWorker = targets.find(
-    (target) => target.type === "service_worker" && target.url.startsWith("chrome-extension://"),
+    (target) => target.type === "service_worker" && target.url.endsWith("/service-worker.js"),
   );
   assert.ok(serviceWorker, "Chrome extension service worker target was not found");
   const response = await fetch(`${targetsUrl.slice(0, -4)}close/${serviceWorker.id}`, { method: "PUT" });

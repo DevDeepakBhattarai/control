@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { EventEmitter } from "node:events";
+import { createServer } from "node:http";
 import path from "node:path";
 import vm from "node:vm";
 import { Client } from "@modelcontextprotocol/client";
@@ -10,7 +11,7 @@ import { THREAD_SYNC_AGENT_INSTRUCTION, THREAD_SYNC_WIDGET_URI, ThreadSyncRegist
 import { RalphController, RalphRegistry, SupportCommandBus, ThreadPreparationCoordinator, ThreadTabCleanupController, parseRalphProjectId, ralphRegistrationHandler, ralphSettingsGetHandler, ralphSettingsPutHandler, ralphThreadActiveHandler, ralphThreadCheckHandler, ralphThreadCompleteHandler, ralphThreadsGetHandler, registerChatGptAgents, supportCommandClaimHandler, threadObservationHandler } from "../dist/chatgpt-support.js";
 import { SubagentJobRegistry } from "../dist/subagent-jobs.js";
 
-const temporaryRoot = await mkdtemp(path.join(os.tmpdir(), "win-codex-thread-sync-test-"));
+const temporaryRoot = await mkdtemp(path.join(os.tmpdir(), "control-thread-sync-test-"));
 const projectId = "g-p-6a87fafd6d948191ab3338e485c07c39";
 const namedProjectHome = `https://chatgpt.com/g/${projectId}-deepak/project`;
 const urlA = `https://chatgpt.com/g/${projectId}/c/11111111-1111-4111-8111-111111111111`;
@@ -54,7 +55,7 @@ try {
   await assert.rejects(readFile(path.join(legacyExtensionDirectory, "obsolete.txt"), "utf8"), error => error.code === "ENOENT",
     "the obsolete generated thread-sync extension is removed");
   const manifest = JSON.parse(await readFile(path.join(sync.extensionDirectory, "manifest.json"), "utf8"));
-  assert.deepEqual(manifest.host_permissions, ["https://chatgpt.com/*", "http://127.0.0.1/*"]);
+  assert.deepEqual(manifest.host_permissions, ["https://chatgpt.com/*", "https://gemini.google.com/*", ["https:", "", "claude.ai", "*"].join("/"), ["http:", "", "127.0.0.1", "*"].join("/")]);
   const sourceManifest = JSON.parse(await readFile("support-extension/manifest.json", "utf8"));
   assert.equal(manifest.version, sourceManifest.version, "the generated extension keeps the source version");
   assert.equal(manifest.minimum_chrome_version, undefined, "thread sync is not tied to a Chrome-branded minimum");
@@ -62,7 +63,7 @@ try {
   assert.equal(manifest.action.default_popup, undefined);
   assert.equal(manifest.content_security_policy.extension_pages,
     "script-src 'self'; object-src 'self'; connect-src http://127.0.0.1:*");
-  for (const file of ["popup.html", "popup.js", "popup.css"]) {
+  for (const file of ["popup.html", "popup.js", "popup.css", "gemini-content-script.js", "claude-duet-content-script.js"]) {
     assert.equal(await readFile(path.join(sync.extensionDirectory, file), "utf8"), await readFile(path.join("support-extension", file), "utf8"),
       "generated extension includes the current UI asset " + file);
   }
@@ -527,16 +528,16 @@ try {
   }
   const getRalphSettings = ralphSettingsGetHandler(timingRegistry, sync.extensionToken);
   const putRalphSettings = ralphSettingsPutHandler(timingRegistry, sync.extensionToken);
-  assert.deepEqual((await requestRalphSettings(getRalphSettings)).body, { loopIntervalSeconds: 180, minWorkedSeconds: 1800, subagentProjectUrl: undefined });
+  assert.deepEqual((await requestRalphSettings(getRalphSettings)).body, { geminiAccounts: [1, 2], geminiModel: "Neon", geminiThinkingLevel: "high", loopIntervalSeconds: 180, minWorkedSeconds: 1800, subagentProjectUrl: undefined });
   assert.equal((await requestRalphSettings(getRalphSettings, undefined, "Bearer wrong")).status, 401);
   const intervalChangedAt = Date.now();
   assert.deepEqual((await requestRalphSettings(putRalphSettings, { loopIntervalSeconds: 120 })).body,
-    { loopIntervalSeconds: 120, minWorkedSeconds: 1800, subagentProjectUrl: undefined });
+    { geminiAccounts: [1, 2], geminiModel: "Neon", geminiThinkingLevel: "high", loopIntervalSeconds: 120, minWorkedSeconds: 1800, subagentProjectUrl: undefined });
   const [rescheduledThread] = await timingRegistry.threads();
   assert.ok(rescheduledThread.nextCheckAt >= intervalChangedAt + 119_900 &&
     rescheduledThread.nextCheckAt <= intervalChangedAt + 120_100,
     "changing the check interval reschedules active threads from the current time");
-  assert.deepEqual((await requestRalphSettings(getRalphSettings)).body, { loopIntervalSeconds: 120, minWorkedSeconds: 1800, subagentProjectUrl: undefined });
+  assert.deepEqual((await requestRalphSettings(getRalphSettings)).body, { geminiAccounts: [1, 2], geminiModel: "Neon", geminiThinkingLevel: "high", loopIntervalSeconds: 120, minWorkedSeconds: 1800, subagentProjectUrl: undefined });
   assert.equal((await requestRalphSettings(putRalphSettings, { loopIntervalSeconds: 119 })).status, 400);
   assert.equal((await requestRalphSettings(putRalphSettings, { minWorkedSeconds: -1 })).status, 400);
   assert.equal((await requestRalphSettings(putRalphSettings, { minWorkedSeconds: 86_401 })).status, 400);
@@ -544,10 +545,10 @@ try {
   assert.equal((await (await RalphRegistry.open(timingRoot)).settings()).minWorkedSeconds, 1801, "the worked-duration setting survives restart independently of the polling interval");
   await requestRalphSettings(putRalphSettings, { minWorkedSeconds: 1800 });
   assert.deepEqual(await (await RalphRegistry.open(timingRoot)).settings(),
-    { loopIntervalSeconds: 120, minWorkedSeconds: 1800, subagentProjectUrl: undefined },
+    { geminiAccounts: [1, 2], geminiModel: "Neon", geminiThinkingLevel: "high", loopIntervalSeconds: 120, minWorkedSeconds: 1800, subagentProjectUrl: undefined },
     "the RALPH check interval survives a server restart");
   assert.deepEqual((await requestRalphSettings(putRalphSettings, { minWorkedSeconds: 1800, subagentProjectUrl: namedProjectHome })).body,
-    { loopIntervalSeconds: 120, minWorkedSeconds: 1800, subagentProjectUrl: namedProjectHome });
+    { geminiAccounts: [1, 2], geminiModel: "Neon", geminiThinkingLevel: "high", loopIntervalSeconds: 120, minWorkedSeconds: 1800, subagentProjectUrl: namedProjectHome });
   assert.equal((await (await RalphRegistry.open(timingRoot)).settings()).subagentProjectUrl, namedProjectHome,
     "the Sub-agent project is persisted by the server");
 
@@ -569,7 +570,7 @@ try {
   }));
   const oldIntervalOpenedAt = Date.now();
   const migratedIntervalRegistry = await RalphRegistry.open(oldIntervalRoot);
-  assert.deepEqual(await migratedIntervalRegistry.settings(), { loopIntervalSeconds: 180, minWorkedSeconds: 1800, subagentProjectUrl: undefined },
+  assert.deepEqual(await migratedIntervalRegistry.settings(), { geminiAccounts: [1, 2], geminiModel: "Neon", geminiThinkingLevel: "high", loopIntervalSeconds: 180, minWorkedSeconds: 1800, subagentProjectUrl: undefined },
     "the previous 25-minute default migrates to the repeated 3-minute check interval");
   const [migratedIntervalThread] = await migratedIntervalRegistry.threads();
   assert.ok(migratedIntervalThread.nextCheckAt >= oldIntervalOpenedAt + 179_900 &&
@@ -593,7 +594,7 @@ try {
   }));
   const interimOpenedAt = Date.now();
   const interimIntervalRegistry = await RalphRegistry.open(interimIntervalRoot);
-  assert.deepEqual(await interimIntervalRegistry.settings(), { loopIntervalSeconds: 180, minWorkedSeconds: 1800, subagentProjectUrl: undefined },
+  assert.deepEqual(await interimIntervalRegistry.settings(), { geminiAccounts: [1, 2], geminiModel: "Neon", geminiThinkingLevel: "high", loopIntervalSeconds: 180, minWorkedSeconds: 1800, subagentProjectUrl: undefined },
     "the temporary 10-second default also migrates to the 3-minute check interval");
   const [interimIntervalThread] = await interimIntervalRegistry.threads();
   assert.ok(interimIntervalThread.nextCheckAt >= interimOpenedAt + 179_900 &&
@@ -650,7 +651,7 @@ try {
   // Exercise actual MCP metadata forwarding without opening an HTTP listener.
   server = new McpServer({ name: "thread-sync-test", version: "1" });
   registerThreadSync(server, sync, "mcp-grant");
-  registerChatGptAgents(server, supportCommands, registry, subagentJobs, threadPreparer, launchSupportBrowser, "mcp-grant");
+  registerChatGptAgents(server, supportCommands, registry, subagentJobs, ralphRegistry, threadPreparer, launchSupportBrowser, "mcp-grant");
   client = new Client({ name: "thread-sync-test", version: "1" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await server.connect(serverTransport);
@@ -658,13 +659,13 @@ try {
   const tools = (await client.listTools()).tools;
   const syncDefinition = tools.find(tool => tool.name === "sync_current_thread");
   const getDefinition = tools.find(tool => tool.name === "get_current_thread_url");
-  const sendThreadDefinition = tools.find(tool => tool.name === "send_thread_message");
-  assert.ok(tools.some(tool => tool.name === "start_thread"));
+  const sendThreadDefinition = tools.find(tool => tool.name === "thread");
+  assert.equal(tools.some(tool => tool.name === "start_thread" || tool.name === "send_thread_message"), false);
   assert.equal(tools.some(tool => ["start_task", "list_tasks", "task_done", "start_subagent", "cancel_subagent", "list_subagents", "submit_subagent_result"].includes(tool.name)), false);
   assert.equal(syncDefinition._meta.ui.resourceUri, THREAD_SYNC_WIDGET_URI);
   assert.equal(getDefinition._meta?.ui, undefined);
-  assert.match(sendThreadDefinition.description, /deduplicated internally/);
-  assert.deepEqual([...sendThreadDefinition.inputSchema.required].sort(), ["message", "targetUrl"]);
+  assert.match(sendThreadDefinition.description, /deduplicated/);
+  assert.deepEqual([...sendThreadDefinition.inputSchema.required].sort(), ["action"]);
   const syncCall = sessionId => client.callTool({ name: "sync_current_thread", arguments: {}, _meta: { "openai/session": sessionId } });
   const getCall = sessionId => client.callTool({ name: "get_current_thread_url", arguments: {}, _meta: { "openai/session": sessionId } });
   const [mcpA, mcpB] = await Promise.all([syncCall("mcp-A"), syncCall("mcp-B")]);
@@ -782,9 +783,9 @@ try {
   launchDedupBus.close();
 
   const projectMessage = await client.callTool({
-    name: "send_thread_message",
+    name: "thread",
     arguments: {
-      targetUrl: namedProjectHome,
+      action: "message", targetUrl: namedProjectHome,
       message: "must target an existing thread",
     },
   });
@@ -795,8 +796,8 @@ try {
   const waitingMessageCommand = supportCommands.claim("chrome-browser", ["threadMessaging"], 1000);
   await new Promise(resolve => setImmediate(resolve));
   const messageCall = client.callTool({
-    name: "send_thread_message",
-    arguments: { targetUrl: urlB, message: "Explicit thread message." },
+    name: "thread",
+    arguments: { action: "message", targetUrl: urlB, message: "Explicit thread message." },
   });
   const messageCommand = await waitingMessageCommand;
   assert.equal(automationLaunches, launchesBeforeReadyExecutor,
@@ -818,12 +819,12 @@ try {
   const firstReplayServer = {
     registerResource() {},
     registerTool(name, _definition, handler) {
-      if (name === "send_thread_message") firstReplayHandler = handler;
+      if (name === "thread") firstReplayHandler = handler;
     },
   };
-  registerChatGptAgents(firstReplayServer, supportCommands, registry, subagentJobs, threadPreparer, launchSupportBrowser, "mcp-grant");
+  registerChatGptAgents(firstReplayServer, supportCommands, registry, subagentJobs, ralphRegistry, threadPreparer, launchSupportBrowser, "mcp-grant");
   assert.equal(typeof firstReplayHandler, "function");
-  const retryArguments = { targetUrl: urlB, message: "Transport retry probe." };
+  const retryArguments = { action: "message", targetUrl: urlB, message: "Transport retry probe." };
   const retryExtra = { mcpReq: { id: "same-mcp-request", _meta: { "openai/session": "mcp-A" } } };
   const firstRetryCall = firstReplayHandler(retryArguments, retryExtra);
   const retryDeliveryCommand = await supportCommands.claim("chrome-browser", ["threadMessaging"], 1000);
@@ -842,10 +843,10 @@ try {
   const secondReplayServer = {
     registerResource() {},
     registerTool(name, _definition, handler) {
-      if (name === "send_thread_message") secondReplayHandler = handler;
+      if (name === "thread") secondReplayHandler = handler;
     },
   };
-  registerChatGptAgents(secondReplayServer, supportCommands, registry, subagentJobs, threadPreparer, launchSupportBrowser, "mcp-grant");
+  registerChatGptAgents(secondReplayServer, supportCommands, registry, subagentJobs, ralphRegistry, threadPreparer, launchSupportBrowser, "mcp-grant");
   const replayedRetryResult = await secondReplayHandler(retryArguments, retryExtra);
   assert.equal(replayedRetryResult.structuredContent.conversationUrl, urlB);
   assert.equal(await supportCommands.claim("chrome-browser", ["threadMessaging"], 0), undefined,
@@ -1483,6 +1484,7 @@ try {
   await testRalphWorkerReactivation(sync);
   await testWorker(sync, a.ticket.token, request);
   await testAutomationRedirectGuard(sync);
+  await testRedirectedOwnedTabDoesNotLeak(sync);
   await testWidget(sync.widgetHtml, c.ticket);
 
   // Expired tokens cannot bind, and a new call replaces them.
@@ -1497,7 +1499,7 @@ try {
   await assert.rejects(ThreadSyncRegistry.open(temporaryRoot), SyntaxError, "corrupt state must not be silently reset");
 
   console.log("Thread sync passed: one-time binding, backend thread preparation, local sub-agent results, browser launch gating, long automation keepalive, single-shot sends, RALPH behavior, persistence, auth, and MCP App routing.");
-  console.log("All tests were isolated. No network listener or browser was started.");
+  console.log("Tests used isolated state and a disposable loopback transport. No live account or browser was used.");
 } finally {
   supportCommands?.close();
   await subagentJobs?.close();
@@ -1505,7 +1507,7 @@ try {
   await server?.close();
   // Only remove this test's own mkdtemp directory, never a configured data directory.
   assert.equal(path.dirname(path.resolve(temporaryRoot)), path.resolve(os.tmpdir()));
-  assert.ok(path.basename(temporaryRoot).startsWith("win-codex-thread-sync-test-"));
+  assert.ok(path.basename(temporaryRoot).startsWith("control-thread-sync-test-"));
   await rm(temporaryRoot, { recursive: true, force: true });
 }
 
@@ -2830,6 +2832,83 @@ async function testAutomationRedirectGuard(sync) {
   assert.match(postedResults[0].error, /redirected away from the requested target/);
 }
 
+async function testRedirectedOwnedTabDoesNotLeak(sync) {
+  const generatedConfig = {};
+  vm.runInNewContext(await readFile(path.join(sync.extensionDirectory, "config.js"), "utf8"), generatedConfig);
+
+  // ChatGPT sends an account that cannot open a conversation to its home page. Each RALPH check used to forget
+  // the owned tab without closing it, then open a fresh tab, leaking one tab per check.
+  async function run({ active }) {
+    const storage = { automationThreadTabsV1: { [urlA]: 11 } };
+    const postedResults = [];
+    const removed = [];
+    let created = 0;
+    const context = {
+      URL,
+      AbortSignal,
+      AbortController,
+      crypto: globalThis.crypto,
+      setTimeout,
+      clearTimeout,
+      console,
+      Response,
+      importScripts() {},
+      LOCAL_CODEX_THREAD_SYNC: generatedConfig.LOCAL_CODEX_THREAD_SYNC,
+      browser: {
+        runtime: {
+          id: "a".repeat(32),
+          onMessage: { addListener() {} },
+          onInstalled: { addListener() {} },
+          onStartup: { addListener() {} },
+        },
+        tabs: {
+          query: async query => query.windowType ? [{ id: 1, windowId: 1 }] : [],
+          create: async () => { created += 1; return { id: 12 }; },
+          get: async () => ({ id: 11, status: "complete", url: "https://chatgpt.com/", active }),
+          sendMessage: async () => ({ ok: true, result: { status: "idle" } }),
+          remove: async tabId => { removed.push(tabId); },
+        },
+        scripting: { executeScript: async () => {} },
+        storage: { local: {
+          async get(query) {
+            if (typeof query === "string") return { [query]: storage[query] };
+            return { ...query, ...storage };
+          },
+          async set(values) { Object.assign(storage, values); },
+        } },
+      },
+      fetch: async (endpoint, options) => {
+        assert.equal(endpoint, generatedConfig.LOCAL_CODEX_THREAD_SYNC.commandResultUrl);
+        postedResults.push(JSON.parse(options.body));
+        return new Response("", { status: 200 });
+      },
+    };
+    vm.runInNewContext(await readFile("support-extension/service-worker.js", "utf8"), context);
+    await new Promise(resolve => setImmediate(resolve));
+    configureAutomationContext(context);
+    const inspect = id => context.executeCommand({ id, feature: "ralph", kind: "inspect_thread", conversationUrl: urlA }, "browser-a");
+    return { storage, postedResults, removed, created: () => created, inspect };
+  }
+
+  const background = await run({ active: false });
+  await background.inspect("redirected-first");
+  assert.deepEqual(background.removed, [11], "the redirected owned tab is closed instead of abandoned");
+  assert.equal(background.created(), 0, "an inaccessible conversation does not get a replacement tab");
+  assert.equal(background.postedResults[0].ok, false);
+  assert.match(background.postedResults[0].error, /^CHATGPT_THREAD_INACCESSIBLE:/,
+    "an inaccessible conversation is reported, not disguised as a loading page");
+  assert.equal(JSON.stringify(background.storage.automationThreadTabsV1), JSON.stringify({}));
+
+  await background.inspect("redirected-second");
+  assert.equal(background.created(), 0, "later checks stay tab-free during the cooldown");
+  assert.deepEqual(background.removed, [11]);
+  assert.match(background.postedResults[1].error, /^CHATGPT_THREAD_INACCESSIBLE:/);
+
+  const focused = await run({ active: true });
+  await focused.inspect("focused-tab");
+  assert.equal(focused.removed.includes(11), false, "a tab the user is looking at is never closed");
+}
+
 async function testWorker(sync, token, request) {
   let listener;
   let currentUrl = urlA;
@@ -2840,6 +2919,21 @@ async function testWorker(sync, token, request) {
   const generatedConfig = {};
   vm.runInNewContext(await readFile(path.join(sync.extensionDirectory, "config.js"), "utf8"), generatedConfig);
   const storage = {};
+  const transport = createServer(async (req, res) => {
+    try {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      fetches += 1;
+      const response = await request(JSON.parse(body), req.headers.authorization);
+      res.writeHead(response.status, { "content-type": "application/json" });
+      res.end(JSON.stringify(response.body));
+    } catch (error) {
+      res.writeHead(500, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: String(error) }));
+    }
+  });
+  await new Promise(resolve => transport.listen(0, "127.0.0.1", resolve));
+  try {
   const context = {
     URL, AbortSignal, AbortController, crypto: globalThis.crypto, setTimeout, clearTimeout, console, importScripts() {},
     LOCAL_CODEX_THREAD_SYNC: generatedConfig.LOCAL_CODEX_THREAD_SYNC,
@@ -2866,22 +2960,7 @@ async function testWorker(sync, token, request) {
     fetch: (url, options) => {
       assert.equal(url, generatedConfig.LOCAL_CODEX_THREAD_SYNC.bindUrl);
       assert.equal(options.redirect, "error");
-      // Keep real Fetch's URL/port checks. Replace only socket transport, so no
-      // listener or browser is needed and blocked ports fail before dispatch.
-      return fetch(url, { ...options, dispatcher: {
-        dispatch(_options, handler) {
-          fetches += 1;
-          const responsePromise = request(JSON.parse(options.body), options.headers.authorization);
-          void responsePromise.then(response => {
-            handler.onConnect(() => {});
-            handler.onResponseStarted?.();
-            handler.onHeaders(response.status, ["content-type", "application/json"], () => {}, "OK");
-            handler.onData(Buffer.from(JSON.stringify(response.body)));
-            handler.onComplete([]);
-          }).catch(error => handler.onError(error));
-          return true;
-        },
-      } });
+      return fetch(`http://127.0.0.1:${transport.address().port}/thread-sync/bind`, options);
     },
   };
   const script = await readFile("support-extension/service-worker.js", "utf8");
@@ -2915,6 +2994,10 @@ async function testWorker(sync, token, request) {
     ...context,
     LOCAL_CODEX_THREAD_SYNC: { ...generatedConfig.LOCAL_CODEX_THREAD_SYNC, bindUrl: "https://evil.example/thread-sync/bind" },
   }), /loopback/);
+  } finally {
+    transport.closeAllConnections();
+    await new Promise(resolve => transport.close(resolve));
+  }
 }
 
 async function testWidget(html, ticket) {

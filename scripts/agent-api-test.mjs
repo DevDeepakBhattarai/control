@@ -83,13 +83,18 @@ try {
 	await mkdir(evidenceDirectory, { recursive: true });
 	await writeFile(path.join(evidenceDirectory, "checkout.png"), "fixture");
 	await writeFile(path.join(evidenceDirectory, "unfinished.partial.webm"), "fixture");
+	const electronEvidenceDirectory = path.join(directory, "electron", "recordings", jobId);
+	await mkdir(electronEvidenceDirectory, { recursive: true });
+	await writeFile(path.join(electronEvidenceDirectory, "desktop.png"), "fixture");
+	await writeFile(path.join(electronEvidenceDirectory, "desktop.webm"), "fixture");
+	await writeFile(path.join(electronEvidenceDirectory, "unfinished.partial.webm"), "fixture");
 	await publish(job, "Checkout passed with observed evidence.");
 	const results = await Promise.all(bodies);
 	assert.equal(results[0].state, "complete");
 	assert.equal(results[0].result.trim(), "Checkout passed with observed evidence.");
 	assert.equal(results[1].result, results[0].result);
-	assert.deepEqual(results[0].screenshots, [path.join(evidenceDirectory, "checkout.png")]);
-	assert.deepEqual(results[0].videos, []);
+	assert.deepEqual(results[0].screenshots, [path.join(evidenceDirectory, "checkout.png"), path.join(electronEvidenceDirectory, "desktop.png")]);
+	assert.deepEqual(results[0].videos, [path.join(electronEvidenceDirectory, "desktop.webm")]);
 	assert.equal((await request("", { ...payload, prompt: "different" })).status, 409);
 	const unsent = await request("", { prompt: "Attachment failed", session: "unsent", requestId: "attachment" });
 	const unsentCommand = await claim();
@@ -109,9 +114,6 @@ try {
 	assert.match(failedJob.preparationError, /Delivery uncertain/);
 	assert.equal((await (await request("", failedPayload)).json()).jobId, failedJob.jobId);
 	assert.equal(await commands.claim("extension", ["threadMessaging"], 0), undefined, "uncertain sends are not replayed");
-	const reserved = await jobs.create({ threadId: "api:local" });
-	assert.equal((await request("", { prompt: "Capacity", requestId: "capacity" })).status, 429);
-	await jobs.cancel(reserved.jobId);
 	const uncertainRecovery = await request(`/${failedJob.jobId}/wait`);
 	const uncertainBody = uncertainRecovery.json();
 	assert.equal(await Promise.race([uncertainBody.then(() => "returned"), delay(80, "waiting")]), "waiting",
@@ -143,16 +145,52 @@ try {
 		cwd: directory, timeout: 30_000,
 		env: { ...process.env, DATA_DIR: directory, THREAD_SYNC_PORT: String(server.address().port) },
 	});
+	void run.catch(() => {});
 	const cliSend = await claim();
 	sent(cliSend);
 	const cliJob = (await jobs.forParent("api:cli-test"))[0];
+	await delay(20);
+	const nestedRun = promisify(execFile)(process.execPath,
+		[cli, "run", "--prompt", "Check nested CLI delegation", "--parent-job-id", cliJob.jobId, "--session", "nested-cli"], {
+		cwd: directory, timeout: 30_000,
+		env: { ...process.env, DATA_DIR: directory, THREAD_SYNC_PORT: String(server.address().port) },
+	});
+	const nestedSend = await claim();
+	sent(nestedSend);
+	await delay(20);
+	const cliNestedJob = (await jobs.forParent((await jobs.job(cliJob.jobId)).childThreadId))[0];
+	assert.ok(cliNestedJob, "CLI --parent-job-id uses the worker's conversation as the parent");
+	assert.equal((await request(`/${cliNestedJob.jobId}`)).status, 200,
+		"trusted local operators can inspect a nested assignment during disconnect recovery");
+	await publish(cliNestedJob, "Outcome: passed\nNested CLI assignment verified");
+	assert.equal(JSON.parse((await nestedRun).stdout).outcome, "passed");
+	const recoveredNested = await request(`/${cliNestedJob.jobId}/wait`);
+	assert.equal(recoveredNested.status, 200, "nested assignments use the same recovery endpoint");
+	assert.equal((await recoveredNested.json()).outcome, "passed");
+	const failedNestedRun = promisify(execFile)(process.execPath,
+		[cli, "run", "--prompt", "Report blocked dependency", "--parent-job-id", cliJob.jobId, "--session", "blocked-cli"], {
+		cwd: directory, timeout: 30_000,
+		env: { ...process.env, DATA_DIR: directory, THREAD_SYNC_PORT: String(server.address().port) },
+	});
+	const failedNestedSend = await claim();
+	sent(failedNestedSend);
+	await delay(20);
+	const blockedJob = (await jobs.forParent((await jobs.job(cliJob.jobId)).childThreadId))
+		.find(item => item.requestId && item.jobId !== cliNestedJob.jobId);
+	assert.ok(blockedJob, "a second bounded child was admitted under the active parent");
+	await publish(blockedJob, "Outcome: BLOCKED\nA prerequisite is unavailable");
+	await assert.rejects(failedNestedRun, error => {
+		assert.equal(error.code, 1, "declared blocked outcomes make the CLI fail");
+		assert.equal(JSON.parse(error.stdout).outcome, "blocked");
+		return true;
+	});
 	await delay(16_000);
 	await publish(cliJob, "CLI received its report through one held request");
 	const runResult = await run;
 	assert.equal(JSON.parse(runResult.stdout).result.trim(), "CLI received its report through one held request");
 	assert.match(runResult.stderr, /Recover an interrupted connection/);
 	assert.equal(requests.filter(req => req.session === "cli-test").length, 1);
-	assert.equal(requests.filter(req => req.url.includes("/wait")).length, 5, "only explicit recovery requests use wait");
+	assert.equal(requests.filter(req => req.url.includes("/wait")).length, 6, "only explicit recovery requests use wait");
 	const status = await promisify(execFile)(process.execPath, [cli, "status", cliJob.jobId], {
 		env: { ...process.env, DATA_DIR: directory, THREAD_SYNC_PORT: String(server.address().port) },
 	});

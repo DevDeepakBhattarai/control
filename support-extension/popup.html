@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Local Codex Support</title>
+  <title>Control Support</title>
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
@@ -13,7 +13,7 @@
         <svg viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>
       </span>
       <span class="brand-text">
-        <strong>Local Codex</strong>
+        <strong>Control Support</strong>
         <small>Support extension</small>
       </span>
     </div>
@@ -58,6 +58,10 @@
         <summary>Tasks <span id="subagentCount" class="section-count">0</span></summary>
         <ul id="subagentThreadList" class="threads"></ul>
       </details>
+      <details id="taskHistorySection" class="thread-section" hidden>
+        <summary>Recent task results <span id="taskHistoryCount" class="section-count">0</span></summary>
+        <ul id="taskHistoryList" class="threads"></ul>
+      </details>
       <details id="activeSection" class="thread-section" open hidden>
         <summary>Active <span id="activeCount" class="section-count">0</span></summary>
         <ul id="threadList" class="threads"></ul>
@@ -101,10 +105,10 @@
       <div class="card">
         <div class="card-header">
           <h2>Features</h2>
-          <p class="note">Enable the automation executor and task messaging in the Chrome profile that runs ChatGPT workers.</p>
+          <p class="note">Enable the automation executor and task messaging in the Chrome profile that runs Control workers.</p>
         </div>
         <label class="toggle">
-          <span class="toggle-text">Thread sync<small>Bind ChatGPT threads to Local Codex sessions.</small></span>
+          <span class="toggle-text">Thread sync<small>Bind threads to Control sessions.</small></span>
           <span class="switch"><input id="threadSync" type="checkbox"><i aria-hidden="true"></i></span>
         </label>
         <label class="toggle">
@@ -122,6 +126,10 @@
         <label class="toggle">
           <span class="toggle-text">Task and thread messaging<small>Execute bounded specifications and deliver reports to parents.</small></span>
           <span class="switch"><input id="threadMessaging" type="checkbox"><i aria-hidden="true"></i></span>
+        </label>
+        <label class="toggle">
+          <span class="toggle-text">Gemini auto-allow tools<small>Automatically click Always allow on Gemini tool permission cards.</small></span>
+          <span class="switch"><input id="geminiAutoAllow" type="checkbox"><i aria-hidden="true"></i></span>
         </label>
       </div>
 
@@ -143,7 +151,24 @@
         <p id="ralphMinWorkedStatus" class="note">Default is 1800 seconds (30 minutes). Only a final response with a longer worked duration reaches the inspector. Error recovery and missing final responses continue directly.</p>
       </div>
 
-      <div class="card" data-legacy-continuation hidden>
+      <div class="card">
+        <h2><label for="geminiAccounts">Gemini round-robin accounts &amp; mode</label></h2>
+        <div class="input-row">
+          <input id="geminiAccounts" type="text" placeholder="1, 2" aria-label="Gemini account indices">
+          <input id="geminiModel" type="text" placeholder="Neon" aria-label="Gemini model" style="max-width: 96px">
+          <select id="geminiThinkingLevel" aria-label="Gemini thinking level">
+            <option value="high">High</option>
+            <option value="medium">Medium</option>
+            <option value="low">Low</option>
+          </select>
+        </div>
+        <div class="card-footer">
+          <button id="saveGeminiSettings" class="button" type="button">Save Gemini settings</button>
+        </div>
+        <p id="geminiSettingsStatus" class="note">Comma-separated /u/ account indices (e.g. 1, 2). New Gemini threads rotate across accounts and select this model &amp; thinking level.</p>
+      </div>
+
+            <div class="card" data-legacy-continuation hidden>
         <h2><label for="ralphProjects">RALPH projects</label></h2>
         <textarea id="ralphProjects" rows="5" spellcheck="false" placeholder="One project URL or project ID per line"></textarea>
         <div class="card-footer">

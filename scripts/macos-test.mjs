@@ -26,7 +26,7 @@ const root = realpathSync(path.resolve(__dirname, '..'));
 const installationId = existsSync(path.join(root, 'foreign')) ? 'another-installation' : createHash('sha256').update(root).digest('hex');
 createServer((req,res) => {
   res.setHeader('content-type', 'application/json');
-  res.end(JSON.stringify({ok:true,name:'local-codex',installationId,pid:process.pid}));
+  res.end(JSON.stringify({ok:true,name:'control',installationId,pid:process.pid}));
 }).listen(${port},'127.0.0.1');
 `);
 const tunnelSource = path.join(temporary, "Tunnel.swift");
@@ -51,10 +51,10 @@ for (const file of ["scripts/tray.mjs", "scripts/macos/TrayController.swift", "s
   await copyFile(path.join(root, file), destination);
 }
 execFileSync(process.execPath, [path.join(fixture, "scripts/tray.mjs"), "build", "tray-test"], { stdio: "inherit", env: { ...process.env, PATH: `${temporary}:${process.env.PATH}` } });
-const app = path.join(fixture, ".data/runtime/Local Codex.app");
+const app = path.join(fixture, ".data/runtime/Control.app");
 execFileSync("/usr/bin/plutil", ["-lint", path.join(app, "Contents/Info.plist")], { stdio: "inherit" });
 execFileSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", app], { stdio: "inherit" });
-const menuBar = spawn(path.join(app, "Contents/MacOS/local-codex"), [], { stdio: ["ignore", "ignore", "pipe"] });
+const menuBar = spawn(path.join(app, "Contents/MacOS/control"), [], { stdio: ["ignore", "ignore", "pipe"] });
 let diagnostics = "";
 menuBar.stderr.setEncoding("utf8").on("data", chunk => { diagnostics += chunk; });
 try {

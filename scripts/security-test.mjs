@@ -367,8 +367,8 @@ try {
       "io.modelcontextprotocol/clientCapabilities": {},
     } },
   }, token.access_token, { "mcp-protocol-version": "2026-07-28", "mcp-method": "tools/list" });
-  if (codexDenied.status !== 403 || !codexDenied.responseText.includes("local CLI")) {
-    throw new Error("Codex must use the local API rather than the ChatGPT computer connector.");
+  if (codexDenied.status !== 403 || !codexDenied.responseText.includes("control-agent CLI")) {
+    throw new Error("Codex must use the local API rather than the remote MCP connector.");
   }
 
   // Execute before either discovery or a legacy initialize. A new client needs no handshake.

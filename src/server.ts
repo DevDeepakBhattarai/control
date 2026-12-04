@@ -88,6 +88,7 @@ import { SubagentJobRegistry } from "./subagent-jobs.js";
 import { ScheduledTasks, createScheduleApi } from "./scheduled-tasks.js";
 import { createAgentApi } from "./agent-api.js";
 import { createVoiceApi, registerVoiceTool } from "./voice-api.js";
+import { createConsentPinPublisher } from "./consent-pins.js";
 
 const PORT = Number(process.env.PORT ?? 6000);
 const HOST = process.env.HOST ?? "localhost";
@@ -127,7 +128,7 @@ const CHATGPT_FILE_DOWNLOAD_TIMEOUT_MS = boundedIntegerEnv(
   10 * 60_000,
 );
 const MAX_CHATGPT_FILE_REDIRECTS = 5;
-const SERVER_NAME = "local-codex";
+const SERVER_NAME = "control";
 const INSTALLATION_ROOT = path.resolve(import.meta.dirname, "..");
 const INSTALLATION_ID = createHash("sha256")
   .update(process.platform === "win32" ? INSTALLATION_ROOT.toLowerCase() : INSTALLATION_ROOT)
@@ -190,12 +191,37 @@ const ALLOWED_REDIRECT_URIS = new Set(
 );
 const REQUIRE_EXACT_REDIRECT_URIS =
   process.env.REQUIRE_EXACT_REDIRECT_URIS !== "false";
+// Gemini registers user-bound callbacks on Google's OAuth redirect hosts
+// (https://developers.google.com/connected-apps/mcp/oauth). The path holds a
+// per-user, per-server ID, so these are matched by host and path shape.
+const ALLOW_GEMINI_REDIRECTS = process.env.ALLOW_GEMINI_REDIRECTS !== "false";
+const GEMINI_REDIRECT_HOSTS = new Set([
+  "oauth-redirect.googleusercontent.com",
+  "oauth-redirect-sandbox.googleusercontent.com",
+  "oauth-redirect-test.googleusercontent.com",
+]);
+const GEMINI_REDIRECT_PATH = /^\/[ar]\/[A-Za-z0-9_.~-]{1,512}$/;
+const GEMINI_ENTERPRISE_REDIRECT_URI =
+  "https://vertexaisearch.cloud.google.com/oauth-redirect";
+// Hosted Claude apps (claude.ai, Desktop, mobile, Cowork, Duet) share one callback
+// (https://claude.com/docs/connectors/building/authentication). The claude.com
+// variant is accepted in case the callback moves. Claude Code uses a loopback
+// callback, which is always allowed.
+const ALLOW_CLAUDE_REDIRECTS = process.env.ALLOW_CLAUDE_REDIRECTS !== "false";
+const CLAUDE_REDIRECT_URIS = new Set([
+  "https://claude.ai/api/mcp/auth_callback",
+  "https://claude.com/api/mcp/auth_callback",
+]);
 const CORS_ALLOWED_ORIGINS = new Set(
   parseCsvEnv("CORS_ALLOWED_ORIGINS", [
     "https://chatgpt.com",
     "https://chat.openai.com",
+    "https://gemini.google.com",
+    "https://claude.ai",
+    "https://claude.com",
   ]),
 );
+const CONSENT_PIN_FILE = path.resolve(DATA_DIR, "runtime", "oauth-consent-pin.json");
 
 type OAuthClient = {
   clientId: string;
@@ -273,6 +299,7 @@ const codes = new Map<string, AuthorizationCode>();
 const authorizationTransactions = new Map<string, AuthorizationTransaction>();
 const grants = new Map<string, OAuthGrant>();
 const refreshTokenIndex = new Map<string, string>();
+const consentPins = createConsentPinPublisher(CONSENT_PIN_FILE);
 let signingKey: JWK;
 let publicJwks: { keys: JWK[] };
 let localJwks: ReturnType<typeof createLocalJWKSet>;
@@ -359,6 +386,15 @@ const authorizeSubmitRateLimit = createRateLimiter("oauth-authorize-post", 15 * 
 const tokenRateLimit = createRateLimiter("oauth-token", 15 * 60 * 1000, 120);
 const revokeRateLimit = createRateLimiter("oauth-revoke", 15 * 60 * 1000, 120);
 
+app.use("/.well-known", (req, res, next) => {
+  res.once("finish", () => {
+    console.log(
+      `[discovery] ${req.method} ${req.originalUrl} ${res.statusCode} user_agent=${JSON.stringify(req.get("user-agent"))}`,
+    );
+  });
+  next();
+});
+
 app.get("/health", (_req, res) => {
   res.json({
     ok: true,
@@ -400,12 +436,16 @@ app.get("/oauth/jwks", (_req, res) => {
   res.json(publicJwks);
 });
 
-app.post("/oauth/register", registrationRateLimit, async (req, res) => {
+app.post("/oauth/register", logRegistrationResponse, registrationRateLimit, async (req, res) => {
   await reloadAuthStoreIfChanged();
 
   const parsed = dcrRequestSchema.safeParse(req.body);
 
   if (!parsed.success) {
+    console.warn(
+      `[oauth/register] Rejected registration: ${parsed.error.issues.map(issue => `${issue.path.join(".") || "body"}: ${issue.message}`).join("; ")}; ` +
+      `redirect_uris=${JSON.stringify((req.body as { redirect_uris?: unknown } | undefined)?.redirect_uris)}`,
+    );
     return res.status(400).json({
       error: "invalid_client_metadata",
       error_description: parsed.error.message,
@@ -418,6 +458,7 @@ app.post("/oauth/register", registrationRateLimit, async (req, res) => {
       : parsed.data.token_endpoint_auth_method;
 
   if (tokenAuthMethod !== "none") {
+    console.warn(`[oauth/register] Rejected token_endpoint_auth_method ${tokenAuthMethod}.`);
     return res.status(400).json({
       error: "invalid_client_metadata",
       error_description:
@@ -437,7 +478,7 @@ app.post("/oauth/register", registrationRateLimit, async (req, res) => {
     return res.status(200).json(clientResponse(existingClient));
   }
 
-  if (clients.size >= MAX_OAUTH_CLIENTS) {
+  if (clients.size >= MAX_OAUTH_CLIENTS && !evictUnusedClient()) {
     return res.status(429).json({
       error: "invalid_client_metadata",
       error_description: "The local OAuth client registration limit has been reached.",
@@ -473,7 +514,7 @@ app.get("/oauth/authorize", authorizePageRateLimit, async (req, res) => {
 
   const client = clients.get(parsed.data.client_id);
 
-  if (!client || !client.redirectUris.includes(parsed.data.redirect_uri)) {
+  if (!client || !isRegisteredRedirectUri(client, parsed.data.redirect_uri)) {
     return res
       .status(400)
       .send(renderErrorPage("Invalid OAuth client or redirect URI"));
@@ -501,10 +542,19 @@ app.get("/oauth/authorize", authorizePageRateLimit, async (req, res) => {
   });
 
   const clientLabel = client.clientName ?? parsed.data.client_id;
+  const platform = oauthPlatformLabel(client, parsed.data.redirect_uri);
+  const createdAt = Date.now();
+  void consentPins.publish(transactionId, {
+    pin: consentPin,
+    client: clientLabel,
+    platform,
+    createdAt,
+    expiresAt: createdAt + AUTH_TRANSACTION_TTL_MS,
+  });
   console.log(
     `\n========================================\n` +
     `  OAUTH CONSENT PIN: ${consentPin}\n` +
-    `  Client: ${clientLabel}\n` +
+    `  Client: ${clientLabel} (${platform})\n` +
     `  Expires in: ${Math.round(AUTH_TRANSACTION_TTL_MS / 60000)} minutes\n` +
     `========================================\n`,
   );
@@ -542,6 +592,7 @@ app.post("/oauth/authorize", authorizeSubmitRateLimit, async (req, res) => {
   if (transaction.expiresAt < Date.now()) {
     console.warn("[oauth/authorize POST] Transaction expired:", transaction.transactionId.slice(0, 12) + "...");
     authorizationTransactions.delete(transaction.transactionId);
+    void consentPins.remove(transaction.transactionId);
     return res
       .status(400)
       .send(renderErrorPage("Authorization request expired. Start the connection again."));
@@ -551,14 +602,19 @@ app.post("/oauth/authorize", authorizeSubmitRateLimit, async (req, res) => {
   // render the same completion page instead of showing an error.
   if (transaction.redirectedTo) {
     console.log("[oauth/authorize POST] Duplicate submission detected; re-rendering callback completion.");
-    return sendAuthorizationCallback(res, transaction.redirectedTo);
+    return sendAuthorizationCallback(
+      res,
+      transaction.redirectedTo,
+      oauthPlatformLabel(clients.get(transaction.clientId), transaction.request.redirect_uri),
+    );
   }
 
   const client = clients.get(transaction.clientId);
   const request = transaction.request;
 
-  if (!client || !client.redirectUris.includes(request.redirect_uri)) {
+  if (!client || !isRegisteredRedirectUri(client, request.redirect_uri)) {
     authorizationTransactions.delete(transaction.transactionId);
+    void consentPins.remove(transaction.transactionId);
     return res
       .status(400)
       .send(renderErrorPage("OAuth client is no longer available"));
@@ -566,6 +622,7 @@ app.post("/oauth/authorize", authorizeSubmitRateLimit, async (req, res) => {
 
   if (parsed.data.action === "deny") {
     authorizationTransactions.delete(transaction.transactionId);
+    void consentPins.remove(transaction.transactionId);
     return redirectOAuthError(
       request.redirect_uri,
       request.state,
@@ -606,6 +663,9 @@ app.post("/oauth/authorize", authorizeSubmitRateLimit, async (req, res) => {
   const redirectUrl = new URL(request.redirect_uri);
   redirectUrl.searchParams.set("code", code);
   if (request.state) redirectUrl.searchParams.set("state", request.state);
+  // RFC 9207: Gemini CLI requires the issuer in the authorization response.
+  redirectUrl.searchParams.set("iss", AUTH_ISSUER);
+  void consentPins.remove(transaction.transactionId);
 
   // Keep the transaction around briefly so duplicate POSTs re-redirect
   // instead of showing "expired". It will be cleaned up by cleanupEphemeralState.
@@ -615,7 +675,11 @@ app.post("/oauth/authorize", authorizeSubmitRateLimit, async (req, res) => {
   console.log(
     `[oauth/authorize] ${requestId} approved transaction ${transaction.transactionId.slice(0, 12)}...; rendering callback completion.`,
   );
-  return sendAuthorizationCallback(res, redirectUrl.toString());
+  return sendAuthorizationCallback(
+    res,
+    redirectUrl.toString(),
+    oauthPlatformLabel(client, request.redirect_uri),
+  );
 });
 
 app.post("/oauth/token", tokenRateLimit, async (req, res) => {
@@ -679,14 +743,22 @@ app.post("/oauth/token", tokenRateLimit, async (req, res) => {
         });
       }
 
-      const refreshToken = `lrt_${randomId(48)}`;
-      rotateRefreshToken(
-        grant,
-        lookup.hash,
-        lookup.match,
-        refreshToken,
-        now,
-      );
+      // Gemini persistent linking keeps its original refresh token and
+      // expects the server not to rotate it, so reuse the presented token.
+      const keepRefreshToken =
+        lookup.match === "primary" && usesStableRefreshTokens(client);
+      const refreshToken = keepRefreshToken
+        ? refreshRequest.refresh_token
+        : `lrt_${randomId(48)}`;
+      if (!keepRefreshToken) {
+        rotateRefreshToken(
+          grant,
+          lookup.hash,
+          lookup.match,
+          refreshToken,
+          now,
+        );
+      }
       grant.lastUsedAt = now;
       await persistAuthStore();
 
@@ -787,7 +859,7 @@ app.post("/mcp", requireOAuth, async (req: AuthedRequest, res: Response) => {
     ?? client.data.params?.clientInfo?.name : undefined;
   if (name && /codex/i.test(name)) {
     res.status(403).json({ jsonrpc: "2.0", id: client.success ? client.data.id ?? null : null,
-      error: { code: -32000, message: "This computer connector is for ChatGPT. Codex delegates through the local CLI or /agents API." } });
+      error: { code: -32000, message: "Codex CLI clients delegate through the local control-agent CLI or /agents API instead of the remote MCP connector." } });
     return;
   }
   const session = client.success ? client.data.params?._meta?.["openai/session"] : undefined;
@@ -851,7 +923,8 @@ const redirectUriSchema = z
   .refine(isAllowedRedirectUri, "Redirect URI is not allowed.");
 
 const dcrRequestSchema = z.object({
-  redirect_uris: z.array(redirectUriSchema).min(1).max(5),
+  // Gemini registers six callbacks at once; other clients send up to 16.
+  redirect_uris: z.array(redirectUriSchema).min(1).max(16),
   client_name: z.string().min(1).max(100).optional(),
   scope: z.string().max(512).optional(),
   grant_types: z.array(z.string().max(64)).max(5).optional(),
@@ -865,7 +938,8 @@ const authorizeRequestSchema = z.object({
   redirect_uri: redirectUriSchema,
   code_challenge: z.string().min(43).max(128).regex(/^[A-Za-z0-9_-]+$/),
   code_challenge_method: z.literal("S256"),
-  state: z.string().max(2048).optional(),
+  // Gemini sends opaque state values of up to 8 KiB.
+  state: z.string().max(8192).optional(),
   scope: z.string().max(512).optional(),
   resource: z.string().url().max(2048).optional(),
 });
@@ -1431,10 +1505,11 @@ const chatGptFileInputSchema = z
   })
   .strict();
 
-const saveChatGptFileOutputSchema = {
+const saveFileOutputSchema = {
   path: z.string(),
   bytesWritten: z.number().int().nonnegative(),
-  fileId: z.string(),
+  source: z.enum(["attachment", "url", "base64", "text"]),
+  fileId: z.string().optional(),
   fileName: z.string().optional(),
   mimeType: z.string().optional(),
 };
@@ -1490,10 +1565,10 @@ function validateChatGptDownloadUrl(value: string) {
   const url = new URL(value);
 
   if (url.protocol !== "https:") {
-    throw new Error("ChatGPT file download URLs must use HTTPS.");
+    throw new Error("Remote file download URLs must use HTTPS.");
   }
   if (url.username || url.password) {
-    throw new Error("ChatGPT file download URLs must not contain credentials.");
+    throw new Error("Remote file download URLs must not contain credentials.");
   }
 
   const hostname = url.hostname.toLowerCase();
@@ -1504,7 +1579,7 @@ function validateChatGptDownloadUrl(value: string) {
     hostname === "127.0.0.1" ||
     hostname === "::1"
   ) {
-    throw new Error("Refusing to download a ChatGPT file from a local address.");
+    throw new Error("Refusing to download a remote file from a local address.");
   }
 
   return url;
@@ -1527,12 +1602,12 @@ async function downloadChatGptFile(downloadUrl: string) {
       const location = response.headers.get("location");
       if (!location) {
         throw new Error(
-          `ChatGPT file download redirected with HTTP ${response.status} but did not include a Location header.`,
+          `Remote file download redirected with HTTP ${response.status} but did not include a Location header.`,
         );
       }
       if (redirectCount === MAX_CHATGPT_FILE_REDIRECTS) {
         throw new Error(
-          `ChatGPT file download exceeded ${MAX_CHATGPT_FILE_REDIRECTS} redirects.`,
+          `Remote file download exceeded ${MAX_CHATGPT_FILE_REDIRECTS} redirects.`,
         );
       }
 
@@ -1544,7 +1619,7 @@ async function downloadChatGptFile(downloadUrl: string) {
 
     if (!response.ok) {
       throw new Error(
-        `ChatGPT file download failed with HTTP ${response.status} ${response.statusText}.`,
+        `Remote file download failed with HTTP ${response.status} ${response.statusText}.`,
       );
     }
 
@@ -1556,13 +1631,13 @@ async function downloadChatGptFile(downloadUrl: string) {
         declaredBytes > MAX_CHATGPT_FILE_BYTES
       ) {
         throw new Error(
-          `ChatGPT file is ${declaredBytes} bytes; maximum supported size is ${MAX_CHATGPT_FILE_BYTES} bytes.`,
+          `Remote file is ${declaredBytes} bytes; maximum supported size is ${MAX_CHATGPT_FILE_BYTES} bytes.`,
         );
       }
     }
 
     if (!response.body) {
-      throw new Error("ChatGPT file download returned an empty response body.");
+      throw new Error("Remote file download returned an empty response body.");
     }
 
     const chunks: Buffer[] = [];
@@ -1580,7 +1655,7 @@ async function downloadChatGptFile(downloadUrl: string) {
         if (totalBytes > MAX_CHATGPT_FILE_BYTES) {
           await reader.cancel();
           throw new Error(
-            `ChatGPT file exceeded the maximum supported size of ${MAX_CHATGPT_FILE_BYTES} bytes while downloading.`,
+            `Remote file exceeded the maximum supported size of ${MAX_CHATGPT_FILE_BYTES} bytes while downloading.`,
           );
         }
 
@@ -1593,7 +1668,7 @@ async function downloadChatGptFile(downloadUrl: string) {
     return Buffer.concat(chunks, totalBytes);
   }
 
-  throw new Error("ChatGPT file download failed unexpectedly.");
+  throw new Error("Remote file download failed unexpectedly.");
 }
 
 function detectSupportedImageMimeType(buffer: Buffer) {
@@ -1648,7 +1723,8 @@ function createMcpServer(ownerId: string) {
   ];
   const server = new McpServer({
     name: SERVER_NAME,
-    version: "0.1.0",
+    title: "Control",
+    version: "1.4.0",
   }, instructions.length > 0 ? { instructions: instructions.join("\n") } : {});
 
   if (threadSync) registerThreadSync(server, threadSync, ownerId);
@@ -1659,6 +1735,7 @@ function createMcpServer(ownerId: string) {
       supportCommands,
       threadSync.registry,
       subagentJobs,
+      ralphRegistry,
       threadPreparer,
       launchChrome,
       ownerId,
@@ -1786,19 +1863,32 @@ function createMcpServer(ownerId: string) {
   );
 
   server.registerTool(
-    "save_chatgpt_file",
+    "save_file",
     {
-      title: "Save ChatGPT File",
+      title: "Save File or Image",
       description:
-        "Save a file from the current ChatGPT conversation directly to the local computer. This accepts ChatGPT file attachments, including images generated by ChatGPT, through the ChatGPT file-parameter bridge. Use it when the user asks to save, copy, or download an existing chat file to a local path. This tool does not generate the file itself.",
+        "Save a file or image to the local computer from any MCP client (Claude, Gemini, or ChatGPT). Provide exactly one source: 'url' (an HTTPS download URL fetched server-side), 'content' (UTF-8 text), 'base64' (base64-encoded binary data for small assets; avoid very large base64 payloads), or 'file' (optional native attachment bridge when supported by the client).",
       inputSchema: {
-        file: chatGptFileInputSchema.describe(
-          "File supplied by ChatGPT. ChatGPT populates this parameter from a file in the conversation.",
-        ),
         path: z
           .string()
           .min(1)
           .describe("Destination file path on the local computer."),
+        url: z
+          .string()
+          .url()
+          .optional()
+          .describe("HTTPS URL of a remote file or image to download directly to path."),
+        content: z
+          .string()
+          .optional()
+          .describe("UTF-8 text content to write directly to path."),
+        base64: z
+          .string()
+          .optional()
+          .describe("Base64-encoded binary payload (for small images/files) to decode and write to path."),
+        file: chatGptFileInputSchema
+          .optional()
+          .describe("Optional native client file-attachment bridge object when populated by the host."),
         createDirs: z
           .boolean()
           .default(true)
@@ -1808,7 +1898,7 @@ function createMcpServer(ownerId: string) {
           .default(true)
           .describe("Replace an existing destination file. Defaults to true."),
       },
-      outputSchema: saveChatGptFileOutputSchema,
+      outputSchema: saveFileOutputSchema,
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -1818,9 +1908,37 @@ function createMcpServer(ownerId: string) {
         "openai/fileParams": ["file"],
       },
     },
-    async ({ file, path: filePath, createDirs, overwrite }) => {
+    async ({ file, url, content, base64, path: filePath, createDirs, overwrite }) => {
+      const providedSources = [
+        file ? "attachment" : null,
+        url ? "url" : null,
+        base64 !== undefined ? "base64" : null,
+        content !== undefined ? "text" : null,
+      ].filter((value): value is "attachment" | "url" | "base64" | "text" => value !== null);
+
+      if (providedSources.length !== 1) {
+        throw new Error("Provide exactly one source: url, content, base64, or file.");
+      }
+
+      const source = providedSources[0];
       const resolved = path.resolve(filePath);
-      const bytes = await downloadChatGptFile(file.download_url);
+      let bytes: Buffer;
+      if (source === "attachment" && file) {
+        bytes = await downloadChatGptFile(file.download_url);
+      } else if (source === "url" && url) {
+        bytes = await downloadChatGptFile(url);
+      } else if (source === "base64" && base64 !== undefined) {
+        const cleaned = base64.replace(/^data:[^;]+;base64,/i, "").replace(/\s+/g, "");
+        bytes = Buffer.from(cleaned, "base64");
+        if (bytes.byteLength > MAX_CHATGPT_FILE_BYTES) {
+          throw new Error(`Decoded file is ${bytes.byteLength} bytes; maximum supported size is ${MAX_CHATGPT_FILE_BYTES} bytes.`);
+        }
+      } else {
+        bytes = Buffer.from(content ?? "", "utf8");
+        if (bytes.byteLength > MAX_CHATGPT_FILE_BYTES) {
+          throw new Error(`Text file is ${bytes.byteLength} bytes; maximum supported size is ${MAX_CHATGPT_FILE_BYTES} bytes.`);
+        }
+      }
 
       if (createDirs) {
         await mkdir(path.dirname(resolved), { recursive: true });
@@ -1828,12 +1946,14 @@ function createMcpServer(ownerId: string) {
 
       await writeFile(resolved, bytes, { flag: overwrite ? "w" : "wx" });
 
+      const detectedMime = detectSupportedImageMimeType(bytes);
       const structuredContent = {
         path: resolved,
         bytesWritten: bytes.byteLength,
-        fileId: file.file_id,
-        ...(file.file_name ? { fileName: file.file_name } : {}),
-        ...(file.mime_type ? { mimeType: file.mime_type } : {}),
+        source,
+        ...(file?.file_id ? { fileId: file.file_id } : {}),
+        ...(file?.file_name ? { fileName: file.file_name } : {}),
+        ...(file?.mime_type ? { mimeType: file.mime_type } : detectedMime ? { mimeType: detectedMime } : {}),
       };
 
       return {
@@ -1999,7 +2119,7 @@ function createMcpServer(ownerId: string) {
       {
         title: "Open Chrome Tab",
         description:
-          "Open and take control of a new tab in the user's real Chrome profile. Call this directly; it starts Chrome if needed and waits for the extension. The returned tabId is already controlled, so do not claim it. Pass that tabId to later calls. When work in the tab is done, call browser_release as the final operation; it closes this agent-opened tab.",
+          "Open and take control of a new tab in the user's real Chrome profile. Call this directly; it starts Chrome if needed and waits for the Control Automation extension. The returned tabId is already controlled, so do not claim it. Pass that tabId to later calls. When work in the tab is done, call browser_release as the final operation; it closes this agent-opened tab.",
         inputSchema: {
           url: z.string().url().optional().describe("Optional http:// or https:// URL to open."),
           active: z.boolean().default(true).describe("Whether the new tab should become active."),
@@ -2388,7 +2508,7 @@ function protectedResourceMetadata() {
     authorization_servers: [AUTH_ISSUER],
     scopes_supported: [REQUIRED_SCOPE],
     bearer_methods_supported: ["header"],
-    resource_name: "Local Computer Control MCP",
+    resource_name: "Control",
   };
 }
 
@@ -2404,6 +2524,7 @@ function authorizationServerMetadata() {
     grant_types_supported: ["authorization_code", "refresh_token"],
     code_challenge_methods_supported: ["S256"],
     token_endpoint_auth_methods_supported: ["none"],
+    authorization_response_iss_parameter_supported: true,
     scopes_supported: [REQUIRED_SCOPE],
     resource_indicators_supported: true,
   };
@@ -2414,7 +2535,7 @@ function validateAuthorizeRequest(
   client?: OAuthClient,
 ) {
   if (!client) return "invalid_client";
-  if (!client.redirectUris.includes(request.redirect_uri))
+  if (!isRegisteredRedirectUri(client, request.redirect_uri))
     return "invalid_request";
   if (request.resource && request.resource !== MCP_PUBLIC_URL)
     return "invalid_target";
@@ -2440,6 +2561,7 @@ function redirectOAuthError(
   const redirectUrl = new URL(redirectUri);
   redirectUrl.searchParams.set("error", error);
   if (state) redirectUrl.searchParams.set("state", state);
+  redirectUrl.searchParams.set("iss", AUTH_ISSUER);
   return res.redirect(302, redirectUrl.toString());
 }
 
@@ -2462,7 +2584,8 @@ function renderConsentPage(
   transactionId: string,
   errorMessage?: string,
 ) {
-  const pinField = `<label for="consent_pin">Consent PIN <small>(check your server terminal)</small></label>
+  const platform = oauthPlatformLabel(client, request.redirect_uri);
+  const pinField = `<label for="consent_pin">Consent PIN <small>(tray menu: Copy OAuth sign-in PIN, <code>pnpm pin</code>, or the server terminal)</small></label>
       <input id="consent_pin" name="consent_pin" type="text" inputmode="numeric" autocomplete="off" maxlength="${CONSENT_PIN_LENGTH}" pattern="[0-9]{${CONSENT_PIN_LENGTH}}" required autofocus />`;
   const error = errorMessage
     ? `<p class="error">${escapeHtml(errorMessage)}</p>`
@@ -2473,7 +2596,7 @@ function renderConsentPage(
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Authorize Local Computer Control MCP</title>
+    <title>Authorize Control</title>
     <style>
       body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: #f6f7f9; color: #16181d; }
       main { max-width: 680px; margin: 10vh auto; padding: 32px; background: white; border: 1px solid #d8dce3; border-radius: 8px; }
@@ -2492,10 +2615,10 @@ function renderConsentPage(
   </head>
   <body>
     <main>
-      <h1>Authorize Local Computer Control MCP</h1>
+      <h1>Authorize Control</h1>
       <p><strong>${escapeHtml(client.clientName ?? request.client_id)}</strong> is requesting access to <code>${escapeHtml(request.resource ?? MCP_PUBLIC_URL)}</code>.</p>
       <p>Redirect destination: <code>${escapeHtml(new URL(request.redirect_uri).origin)}</code></p>
-      <p class="danger">This grants access to tools that can run terminal commands, read/write files, and start processes on this computer. Only approve this request if you started it from ChatGPT.</p>
+      <p class="danger">This grants access to tools that can run terminal commands, read/write files, and start processes on this computer. Only approve this request if you started it from ${escapeHtml(platform)}.</p>
       <p>Scope: <code>${escapeHtml(request.scope ?? REQUIRED_SCOPE)}</code></p>
       ${error}
       <form method="post" action="/oauth/authorize">
@@ -2516,7 +2639,7 @@ function renderErrorPage(message: string) {
   return `<!doctype html><html><body><h1>OAuth Error</h1><p>${escapeHtml(message)}</p></body></html>`;
 }
 
-function sendAuthorizationCallback(res: Response, callbackUrl: string) {
+function sendAuthorizationCallback(res: Response, callbackUrl: string, platform: string) {
   // Some embedded OAuth browsers do not act on an HTTP redirect after the
   // consent form POST. OAuth permits other user-agent redirect mechanisms;
   // this page uses navigation, a meta-refresh fallback, and a visible link.
@@ -2527,11 +2650,12 @@ function sendAuthorizationCallback(res: Response, callbackUrl: string) {
   return res
     .status(200)
     .type("html")
-    .send(renderAuthorizationCallbackPage(callbackUrl));
+    .send(renderAuthorizationCallbackPage(callbackUrl, platform));
 }
 
-function renderAuthorizationCallbackPage(callbackUrl: string) {
+function renderAuthorizationCallbackPage(callbackUrl: string, platform: string) {
   const escapedUrl = escapeHtml(callbackUrl);
+  const escapedPlatform = escapeHtml(platform);
   const callbackJson = JSON.stringify(callbackUrl)
     .replaceAll("<", "\\u003c")
     .replaceAll(">", "\\u003e")
@@ -2557,12 +2681,34 @@ function renderAuthorizationCallbackPage(callbackUrl: string) {
   <body>
     <main>
       <h1>Authorization approved</h1>
-      <p>Returning to ChatGPT…</p>
-      <p><a href="${escapedUrl}" rel="noreferrer">Continue to ChatGPT</a></p>
+      <p>Returning to ${escapedPlatform}…</p>
+      <p><a href="${escapedUrl}" rel="noreferrer">Continue to ${escapedPlatform}</a></p>
     </main>
     <script>window.location.replace(${callbackJson});</script>
   </body>
 </html>`;
+}
+
+/** Logs every registration outcome, including rate-limit and client-limit refusals. */
+function logRegistrationResponse(req: Request, res: Response, next: NextFunction) {
+  const body = req.body as { client_name?: unknown; redirect_uris?: unknown } | undefined;
+  const redirectHosts = Array.isArray(body?.redirect_uris)
+    ? body.redirect_uris.map((value) => {
+        try {
+          return new URL(String(value)).host;
+        } catch {
+          return "invalid";
+        }
+      })
+    : [];
+  res.once("finish", () => {
+    console.log(
+      `[oauth/register] ${res.statusCode} client_name=${JSON.stringify(body?.client_name)} ` +
+      `redirect_hosts=${JSON.stringify(redirectHosts)} content_type=${JSON.stringify(req.get("content-type"))} ` +
+      `user_agent=${JSON.stringify(req.get("user-agent"))}`,
+    );
+  });
+  next();
 }
 
 function logOAuthResponse(pathname: string, req: Request, res: Response) {
@@ -2653,6 +2799,8 @@ function isAllowedRedirectUri(value: string) {
     }
 
     if (redirect.protocol !== "https:") return false;
+    if (ALLOW_GEMINI_REDIRECTS && isGeminiRedirectUrl(redirect)) return true;
+    if (ALLOW_CLAUDE_REDIRECTS && isClaudeRedirectUrl(redirect)) return true;
     if (ALLOWED_REDIRECT_URIS.size > 0) {
       return ALLOWED_REDIRECT_URIS.has(redirect.toString());
     }
@@ -2660,6 +2808,97 @@ function isAllowedRedirectUri(value: string) {
   } catch {
     return false;
   }
+}
+
+function isGeminiRedirectUrl(redirect: URL) {
+  if (redirect.search) return false;
+  if (redirect.toString() === GEMINI_ENTERPRISE_REDIRECT_URI) return true;
+  return (
+    redirect.protocol === "https:" &&
+    redirect.port === "" &&
+    GEMINI_REDIRECT_HOSTS.has(redirect.hostname) &&
+    GEMINI_REDIRECT_PATH.test(redirect.pathname)
+  );
+}
+
+function isClaudeRedirectUrl(redirect: URL) {
+  return CLAUDE_REDIRECT_URIS.has(redirect.toString());
+}
+
+/**
+ * Exact match, except that loopback callbacks ignore the port (RFC 8252 section 7.3).
+ * Claude Code and Gemini CLI listen on a new ephemeral port for each sign-in.
+ */
+function isRegisteredRedirectUri(client: OAuthClient, value: string) {
+  if (client.redirectUris.includes(value)) return true;
+  let requested: URL;
+  try {
+    requested = new URL(value);
+  } catch {
+    return false;
+  }
+  if (requested.protocol !== "http:" || !isLoopbackHost(requested.hostname)) return false;
+  return client.redirectUris.some((registeredValue) => {
+    try {
+      const registered = new URL(registeredValue);
+      return (
+        registered.protocol === "http:" &&
+        registered.hostname === requested.hostname &&
+        registered.pathname === requested.pathname &&
+        registered.search === requested.search
+      );
+    } catch {
+      return false;
+    }
+  });
+}
+
+/** Frees a registration slot by dropping the oldest client with no grant or sign-in in progress. */
+function evictUnusedClient() {
+  const inUse = new Set<string>();
+  for (const grant of grants.values()) inUse.add(grant.clientId);
+  for (const code of codes.values()) inUse.add(code.clientId);
+  for (const transaction of authorizationTransactions.values()) inUse.add(transaction.clientId);
+  const oldest = [...clients.values()]
+    .filter((client) => !inUse.has(client.clientId))
+    .sort((left, right) => left.issuedAt - right.issuedAt)[0];
+  if (!oldest) return false;
+  clients.delete(oldest.clientId);
+  console.log(`[oauth/register] Removed unused client ${oldest.clientName ?? oldest.clientId} to stay within MAX_OAUTH_CLIENTS.`);
+  return true;
+}
+
+function isGeminiRedirectUri(value: string) {
+  try {
+    return isGeminiRedirectUrl(new URL(value));
+  } catch {
+    return false;
+  }
+}
+
+function usesStableRefreshTokens(client: OAuthClient) {
+  return client.redirectUris.some(isGeminiRedirectUri);
+}
+
+function oauthPlatformLabel(client: OAuthClient | undefined, redirectUri: string) {
+  let redirect: URL;
+  try {
+    redirect = new URL(redirectUri);
+  } catch {
+    return client?.clientName ?? "an MCP client";
+  }
+  if (isGeminiRedirectUrl(redirect)) return "Gemini";
+  if (redirect.hostname === "chatgpt.com" || redirect.hostname === "chat.openai.com") {
+    return "ChatGPT";
+  }
+  if (isClaudeRedirectUrl(redirect)) return "Claude";
+  if (isLoopbackHost(redirect.hostname) && /gemini/i.test(client?.clientName ?? "")) {
+    return "Gemini CLI";
+  }
+  if (isLoopbackHost(redirect.hostname) && /claude/i.test(client?.clientName ?? "")) {
+    return "Claude Code";
+  }
+  return client?.clientName ?? "an MCP client";
 }
 
 function generateConsentPin(): string {
@@ -2718,6 +2957,7 @@ function cleanupEphemeralState() {
   for (const [transactionId, transaction] of authorizationTransactions) {
     if (transaction.expiresAt < now) authorizationTransactions.delete(transactionId);
   }
+  void consentPins.prune(now);
 
   for (const [key, entry] of rateLimitEntries) {
     if (entry.resetAt < now) rateLimitEntries.delete(key);
@@ -2743,7 +2983,7 @@ function validateConfiguration() {
     ALLOWED_REDIRECT_URIS.size === 0
   ) {
     throw new Error(
-      "ALLOWED_REDIRECT_URIS must contain the exact ChatGPT callback URI for a public deployment.",
+      "ALLOWED_REDIRECT_URIS must contain the exact ChatGPT callback URI for a public deployment. Gemini and Claude callbacks are allowed separately through ALLOW_GEMINI_REDIRECTS and ALLOW_CLAUDE_REDIRECTS.",
     );
   }
   // Note: OAUTH_CONSENT_PIN env var is no longer used. PINs are generated dynamically per request.
@@ -2918,6 +3158,8 @@ const cleanupTimer = setInterval(cleanupEphemeralState, 60 * 1000);
 cleanupTimer.unref();
 
 const httpServer = app.listen(PORT, HOST, () => {
+  // PINs from an earlier process can never be approved by this one.
+  void consentPins.clear();
   console.log(`${SERVER_NAME} listening on ${PUBLIC_BASE_URL}`);
   console.log(`MCP endpoint: ${MCP_PUBLIC_URL}`);
   console.log(`OAuth issuer: ${AUTH_ISSUER}`);
@@ -2931,13 +3173,16 @@ const httpServer = app.listen(PORT, HOST, () => {
   console.log(`Terminal shell: ${TERMINAL_SHELL}`);
   if (threadSync) {
     console.log(`Thread sync endpoint: ${threadSync.bindUrl}`);
-    console.log(`Local Codex support extension: ${threadSync.extensionDirectory}`);
+    console.log(`Control Support extension: ${threadSync.extensionDirectory}`);
     console.log(`Automatic continuation: ${RALPH_ENABLED ? "enabled" : "disabled"}`);
     console.log(`Thread sync store: ${path.resolve(DATA_DIR, "thread-sync.json")}`);
   }
   console.log(
-    `OAuth consent PIN: dynamically generated per request (${CONSENT_PIN_LENGTH}-digit)`,
+    `OAuth consent PIN: dynamically generated per request (${CONSENT_PIN_LENGTH}-digit); run "pnpm pin" or watch the tray to see it`,
   );
+  console.log(`OAuth consent PIN file: ${CONSENT_PIN_FILE}`);
+  console.log(`Gemini OAuth callbacks: ${ALLOW_GEMINI_REDIRECTS ? "allowed" : "disabled"}`);
+  console.log(`Claude OAuth callbacks: ${ALLOW_CLAUDE_REDIRECTS ? "allowed" : "disabled"}`);
   if (browserService) {
     const browserStatus = browserService.status();
     console.log(`Browser bridge: ${browserStatus.bridgeUrl}`);
@@ -2967,7 +3212,7 @@ async function shutdown(signal: string) {
   supportCommands?.close();
 
   try {
-    await Promise.all([browserClosed, mcpClosed, ...[httpServer, threadSyncHttpServer].filter(server => server !== undefined).map(server =>
+    await Promise.all([browserClosed, mcpClosed, consentPins.clear(), ...[httpServer, threadSyncHttpServer].filter(server => server !== undefined).map(server =>
       new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())),
     )]);
     clearTimeout(forcedExit);

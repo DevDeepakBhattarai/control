@@ -37,7 +37,7 @@ async function port() {
   await new Promise((resolve) => server.close(resolve));
   return value;
 }
-async function launch(name, { enabled = true, packaged = false } = {}) {
+async function launch(name, { enabled = true, packaged = false, hidden = false } = {}) {
   const fixtureDirectory = path.join(temporaryRoot, `fixture-${name.replace(/[^a-z0-9]+/gi, "-")}`);
   await mkdir(fixtureDirectory, { recursive: true });
   const fixture = path.join(fixtureDirectory, "main.mjs");
@@ -69,6 +69,7 @@ async function launch(name, { enabled = true, packaged = false } = {}) {
       <div id="drag" style="width:200px;height:60px;background:#eee" onmousedown="this.textContent='Dragging'" onmouseup="this.textContent='Dropped'">Drag here</div>
       <div style="height:2000px">Scroll test</div><p>End</p>
     `)}));
+    if (${hidden}) { window.webContents.setBackgroundThrottling(true); window.hide(); }
     const stop = await startElectronControlBridge({ getMainWindow: () => window });
     const overlayState = setInterval(async () => {
       if (window.isDestroyed()) return;
@@ -135,6 +136,36 @@ try {
     assert.equal(child.exitCode, 0, child.log());
     assert.equal(service.status().electronConnected, false, `${name} must not expose control`);
   }
+  const hidden = await launch("Electron hidden", { hidden: true });
+  const hiddenControls = service.forSession("hidden-chat");
+  const hiddenTabs = await until(() => hiddenControls.listTabs(), tabs => tabs.some(tab => tab.processId === hidden.pid), "hidden Electron app");
+  const hiddenTab = hiddenTabs.find(tab => tab.processId === hidden.pid);
+  await hiddenControls.claimTab({ tabId: hiddenTab.id, title: hiddenTab.title, url: hiddenTab.url });
+  assert.match((await hiddenControls.snapshot(undefined, false)).snapshot.visibleText, /Electron hidden/);
+  const hiddenSnapshot = await hiddenControls.snapshot();
+  assert.ok(hiddenSnapshot.screenshotData, "a hidden renderer still supplies a screenshot");
+  const hiddenScreenshot = await hiddenControls.screenshot({});
+  for (const data of [hiddenSnapshot.screenshotData, hiddenScreenshot.data]) {
+    const pixel = (await hiddenControls.evaluate(undefined, `(async () => {
+      const image = new Image();
+      image.src = ${JSON.stringify("data:image/png;base64,")} + ${JSON.stringify(data)};
+      await image.decode();
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 1;
+      const context = canvas.getContext('2d');
+      context.drawImage(image, 0, 0, 1, 1);
+      return Array.from(context.getImageData(0, 0, 1, 1).data);
+    })()`)).value;
+    assert.ok(pixel[0] > 100 && pixel[1] > 100 && pixel[2] > 100, "a screenshot must contain the fixture's white page, not a black suspended view");
+  }
+  if (process.env.ELECTRON_HIDDEN_SCREENSHOT) await writeFile(process.env.ELECTRON_HIDDEN_SCREENSHOT, await readFile(hiddenScreenshot.path));
+  const fullHiddenScreenshot = await hiddenControls.screenshot({ fullPage: true });
+  const fullHiddenPng = await readFile(fullHiddenScreenshot.path);
+  assert.ok(fullHiddenPng.readUInt32BE(20) > hiddenSnapshot.snapshot.screenshot.height,
+    "full-page screenshots include content beyond the viewport after showing a hidden window");
+  await hiddenControls.releaseTab(hiddenTab.id);
+  hidden.kill();
+  await once(hidden, "exit");
   const first = await launch("Electron first");
   const second = await launch("Electron second");
   const controls = service.forSession("first-chat");

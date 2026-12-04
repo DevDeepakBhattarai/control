@@ -1,6 +1,6 @@
 const extensionApi = globalThis.browser ?? globalThis.chrome;
 if (!extensionApi?.runtime || !extensionApi?.tabs || !extensionApi?.scripting || !extensionApi?.storage) {
-  throw new Error("Local Codex Support requires standard WebExtension runtime, tabs, scripting, and storage APIs.");
+  throw new Error("Control Support requires standard WebExtension runtime, tabs, scripting, and storage APIs.");
 }
 
 function configureSidePanel() {
@@ -18,7 +18,7 @@ const resultEndpoint = validateLoopbackEndpoint(config?.commandResultUrl, "/chat
 const threadObserveEndpoint = validateLoopbackEndpoint(config?.threadObserveUrl, "/chatgpt-support/threads/observe");
 const ralphRegisterEndpoint = validateLoopbackEndpoint(config?.ralphRegisterUrl, "/chatgpt-support/ralph/register");
 if (typeof config?.extensionToken !== "string" || config.extensionToken.length < 32) {
-  throw new Error("Local Codex Support extension token is missing or invalid.");
+  throw new Error("Control Support extension token is missing or invalid.");
 }
 
 const DEFAULT_SETTINGS = Object.freeze({
@@ -45,6 +45,8 @@ const observingConversations = new Map();
 const observedAt = new Map();
 const AUTOMATION_THREAD_TABS_KEY = "automationThreadTabsV1";
 const RATE_LIMIT_WAIT_MS = 10 * 60_000;
+const THREAD_INACCESSIBLE_KEY = "threadInaccessibleV1";
+const THREAD_INACCESSIBLE_COOLDOWN_MS = 30 * 60_000;
 const AUTOMATION_PAUSE_MS = 5 * 60_000;
 const CONVERSATION_UNAVAILABLE_MESSAGE = "local-codex-support/conversation-unavailable-v1";
 let pauseSync;
@@ -218,9 +220,37 @@ function validateLoopbackEndpoint(value, pathname) {
   const endpoint = new URL(value);
   if (endpoint.protocol !== "http:" || endpoint.hostname !== "127.0.0.1" || endpoint.pathname !== pathname ||
       endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
-    throw new Error(`Local Codex Support endpoint must be ${pathname} on configured IPv4 loopback.`);
+    throw new Error(`Control Support endpoint must be ${pathname} on configured IPv4 loopback.`);
   }
   return endpoint;
+}
+
+const CLAUDE_ORIGIN = ["https:", "", "claude.ai"].join("/");
+const SUPPORTED_TAB_PATTERNS = [
+  "https://chatgpt.com/*",
+  "https://gemini.google.com/*",
+  CLAUDE_ORIGIN + "/duet*",
+];
+
+function providerForUrl(value) {
+  try {
+    const url = new URL(value);
+    if (url.username || url.password) return null;
+    if (url.origin === "https://chatgpt.com") return "chatgpt";
+    if (url.origin === "https://gemini.google.com") return "gemini";
+    const lowerPath = url.pathname.toLowerCase();
+    if (url.origin === CLAUDE_ORIGIN && (lowerPath === "/duet" || lowerPath.startsWith("/duet/"))) return "claude-duet";
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function contentScriptForUrl(value) {
+  const provider = providerForUrl(value);
+  if (provider === "gemini") return "gemini-content-script.js";
+  if (provider === "claude-duet") return "claude-duet-content-script.js";
+  return "content-script.js";
 }
 
 function canonicalProjectId(value) {
@@ -231,11 +261,31 @@ function canonicalProjectId(value) {
 function conversationUrl(value) {
   try {
     const url = new URL(value);
-    const match = url.pathname.match(/^(?:\/g\/([A-Za-z0-9_-]+))?\/c\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\/?$/i);
-    if (url.origin !== "https://chatgpt.com" || url.username || url.password || !match) return null;
-    return (match[1]
-      ? `https://chatgpt.com/g/${canonicalProjectId(match[1])}/c/${match[2].toLowerCase()}`
-      : `https://chatgpt.com/c/${match[2].toLowerCase()}`) + (url.searchParams.get("temporary-chat") === "true" ? "?temporary-chat=true" : "");
+    if (url.username || url.password) return null;
+    if (url.origin === "https://chatgpt.com") {
+      const match = url.pathname.match(/^(?:\/g\/([A-Za-z0-9_-]+))?\/c\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\/?$/i);
+      if (!match) return null;
+      return (match[1]
+        ? `https://chatgpt.com/g/${canonicalProjectId(match[1])}/c/${match[2].toLowerCase()}`
+        : `https://chatgpt.com/c/${match[2].toLowerCase()}`) + (url.searchParams.get("temporary-chat") === "true" ? "?temporary-chat=true" : "");
+    }
+    if (url.origin === "https://gemini.google.com") {
+      const match = url.pathname.match(/^(?:\/u\/(\d+))?\/app\/([A-Za-z0-9_-]{4,128})\/?$/i);
+      if (!match) return null;
+      return match[1]
+        ? `https://gemini.google.com/u/${match[1]}/app/${match[2]}`
+        : `https://gemini.google.com/app/${match[2]}`;
+    }
+    if (url.origin === CLAUDE_ORIGIN) {
+      const segments = url.pathname.split("/").filter(Boolean);
+      if (segments.length === 2 && segments[0].toLowerCase() === "duet" && /^chan_[A-Za-z0-9_-]+$/i.test(segments[1])) {
+        return `${CLAUDE_ORIGIN}/duet/${segments[1]}`;
+      }
+      if (segments.length === 1 && segments[0].toLowerCase() === "duet") {
+        return `${CLAUDE_ORIGIN}/duet`;
+      }
+    }
+    return null;
   } catch {
     return null;
   }
@@ -243,8 +293,8 @@ function conversationUrl(value) {
 
 function normalizeThreadTitle(value) {
   if (typeof value !== "string") return undefined;
-  const title = value.trim().replace(/\s+-\s+ChatGPT$/i, "").trim();
-  if (!title || /^ChatGPT(?:\s+[\u002d\u2013\u2014]\s+.+)?$/i.test(title)) return undefined;
+  const title = value.trim().replace(/\s+-\s+(?:ChatGPT|Google Gemini|Claude)$/i, "").trim();
+  if (!title || /^(?:ChatGPT|Google Gemini|Gemini|Claude Duet|Claude)(?:\s+[\u002d\u2013\u2014]\s+.+)?$/i.test(title)) return undefined;
   const parts = title.split(/\s+[\u002d\u2013\u2014]\s+/).map(part => part.trim());
   if (parts.some(part => /^New chat$/i.test(part))) return undefined;
   return title.slice(0, 200);
@@ -264,16 +314,38 @@ function projectHomeId(value) {
 
 function automationTargetMatches(currentValue, targetValue) {
   try {
-    const targetConversation = conversationUrl(targetValue);
-    if (targetConversation) return conversationUrl(currentValue)?.split("/c/")[1] === targetConversation.split("/c/")[1];
+    const targetProvider = providerForUrl(targetValue);
+    const currentProvider = providerForUrl(currentValue);
+    if (!targetProvider || targetProvider !== currentProvider) return false;
 
-    const targetProject = projectHomeId(targetValue);
-    if (targetProject) return projectHomeId(currentValue) === targetProject;
+    const targetConversation = conversationUrl(targetValue);
+    if (targetConversation) {
+      const currentConversation = conversationUrl(currentValue);
+      if (!currentConversation) return false;
+      if (targetProvider === "chatgpt") {
+        return currentConversation.split("/c/")[1] === targetConversation.split("/c/")[1];
+      }
+      if (targetProvider === "gemini") {
+        return currentConversation === targetConversation;
+      }
+      if (targetProvider === "claude-duet") {
+        if (targetConversation === CLAUDE_ORIGIN + "/duet") return true;
+        return currentConversation === targetConversation;
+      }
+    }
+
+    if (targetProvider === "chatgpt") {
+      const targetProject = projectHomeId(targetValue);
+      if (targetProject) return projectHomeId(currentValue) === targetProject;
+    }
 
     const current = new URL(currentValue);
     const target = new URL(targetValue);
-    if (current.origin !== "https://chatgpt.com" || target.origin !== "https://chatgpt.com") return false;
     const normalizePath = (value) => value.length > 1 ? value.replace(/\/$/, "") : value;
+    if (targetProvider === "gemini") {
+      const normGemini = (p) => normalizePath(p).replace(/^\/u\/0(?=\/)/i, "");
+      return normGemini(current.pathname) === normGemini(target.pathname);
+    }
     return normalizePath(current.pathname) === normalizePath(target.pathname);
   } catch {
     return false;
@@ -386,24 +458,68 @@ async function forgetOwnedThreadTab(value, expectedTabId) {
   await extensionApi.storage.local.set({ [AUTOMATION_THREAD_TABS_KEY]: owned });
 }
 
+function threadInaccessibleError() {
+  return new Error("CHATGPT_THREAD_INACCESSIBLE: ChatGPT sent this conversation to its home page, so the signed-in account cannot open it. " +
+    "No new tab was opened. Sign in with the account that owns the conversation or stop monitoring it.");
+}
+
+// ChatGPT redirects an account that cannot open a conversation to its home page. Remember that for a while so
+// scheduled checks stop opening a fresh tab for the same conversation every few minutes.
+async function markThreadInaccessible(currentUrl) {
+  const stored = (await extensionApi.storage.local.get(THREAD_INACCESSIBLE_KEY))[THREAD_INACCESSIBLE_KEY];
+  const marks = stored && typeof stored === "object" && !Array.isArray(stored) ? { ...stored } : {};
+  const now = Date.now();
+  for (const [url, markedAt] of Object.entries(marks)) {
+    if (!Number.isFinite(markedAt) || now - markedAt >= THREAD_INACCESSIBLE_COOLDOWN_MS) delete marks[url];
+  }
+  marks[currentUrl] = now;
+  await extensionApi.storage.local.set({ [THREAD_INACCESSIBLE_KEY]: marks });
+}
+
+async function assertThreadAccessible(currentUrl) {
+  const marks = (await extensionApi.storage.local.get(THREAD_INACCESSIBLE_KEY))[THREAD_INACCESSIBLE_KEY];
+  const markedAt = marks && typeof marks === "object" ? marks[currentUrl] : undefined;
+  if (Number.isFinite(markedAt) && Date.now() - markedAt < THREAD_INACCESSIBLE_COOLDOWN_MS) throw threadInaccessibleError();
+}
+
+// Forgetting an owned tab without closing it leaks one tab for every later check. Only close a tab that sits on
+// the ChatGPT home page in the background, which is where an inaccessible conversation ends up.
+async function closeRedirectedAutomationTab(tab) {
+  if (!Number.isInteger(tab.id) || tab.active || typeof tab.url !== "string") return false;
+  try {
+    const url = new URL(tab.url);
+    if (url.origin !== "https://chatgpt.com" || url.pathname !== "/") return false;
+  } catch {
+    return false;
+  }
+  await waitForAutomationResume();
+  await extensionApi.tabs.remove(tab.id).catch(() => undefined);
+  return true;
+}
+
 async function findConversationTab(value) {
   const currentUrl = conversationUrl(value);
   if (!currentUrl) return null;
   const owned = await getOwnedThreadTabs();
   const ownedTabId = owned[currentUrl];
   if (Number.isInteger(ownedTabId)) {
+    let tab;
     try {
-      const tab = await extensionApi.tabs.get(ownedTabId);
-      if (typeof tab.url === "string" && automationTargetMatches(tab.url, currentUrl)) {
-        return { tab, owned: true };
-      }
+      tab = await extensionApi.tabs.get(ownedTabId);
     } catch {
       // The user may have closed the automation tab manually.
     }
+    if (tab && typeof tab.url === "string" && automationTargetMatches(tab.url, currentUrl)) {
+      return { tab, owned: true };
+    }
     await forgetOwnedThreadTab(currentUrl, ownedTabId);
+    if (tab && await closeRedirectedAutomationTab(tab)) {
+      await markThreadInaccessible(currentUrl);
+      throw threadInaccessibleError();
+    }
   }
 
-  const tabs = await extensionApi.tabs.query({ url: "https://chatgpt.com/*" });
+  const tabs = await extensionApi.tabs.query({ url: SUPPORTED_TAB_PATTERNS });
   const tab = tabs.find(candidate => Number.isInteger(candidate.id) &&
     typeof candidate.url === "string" && automationTargetMatches(candidate.url, currentUrl));
   return tab ? { tab, owned: false } : null;
@@ -416,6 +532,8 @@ async function acquireAutomationTab(targetUrl, createsNewThread) {
     if (new URL(targetUrl).searchParams.get("temporary-chat") === "true") {
       throw new Error("CHATGPT_TAB_UNAVAILABLE: The temporary task tab is closed. It cannot be reopened.");
     }
+    const requestedConversation = conversationUrl(targetUrl);
+    if (requestedConversation) await assertThreadAccessible(requestedConversation);
   }
   const windows = await extensionApi.tabs.query({ windowType: "normal" });
   const windowId = windows.find(tab => Number.isInteger(tab.windowId) && !tab.incognito)?.windowId;
@@ -502,7 +620,7 @@ async function reactivateRalphConversation(message, sender) {
   }
   const settings = await getSettings();
   const activity = ["running", "idle", "blocked"].includes(message.activity) ? message.activity : undefined;
-  if (settings.errorRecovery && (message.interrupted === true ||
+  if (providerForUrl(currentUrl) === "chatgpt" && settings.errorRecovery && (message.interrupted === true ||
       ["connection_interrupted", "recoverable_error", "rate_limited"].includes(message.pageHealth))) {
     void keepWorkerAliveUntil(recoverPage(sender.tab.id)).catch(error => console.warn("ChatGPT error recovery:", error));
   }
@@ -568,7 +686,9 @@ async function sendAutomationMessage(tabId, command) {
   }
   const recovery = command.recovering ? recoveringPages.get(tabId) : undefined;
   if (command.feature !== "voice") {
-    if (command.recovering && command.targetUrl && await syncAutomationPause(false, command.targetUrl)) {
+    // A fresh chat has no conversation URL (https://chatgpt.com/); the server rejects any other value.
+    const recoveryUrl = command.recovering ? conversationUrl(command.targetUrl) : null;
+    if (recoveryUrl && await syncAutomationPause(false, recoveryUrl)) {
       const recovery = recoveringPages.get(tabId);
       if (recovery) recovery.resume = false;
       if (command.recoveryContinuation) return { ok: true, result: { status: "idle" } };
@@ -588,8 +708,9 @@ async function sendAutomationMessage(tabId, command) {
   // Establish the receiver before dispatching a side-effecting command. A lost response
   // does not prove that the page failed to send the message.
   try {
+    const activeTabUrl = (await extensionApi.tabs.get(tabId)).url;
     if (command.feature === "voice") await extensionApi.scripting.executeScript({ target: { tabId }, world: "MAIN", files: ["voice-audio.js"] });
-    await extensionApi.scripting.executeScript({ target: { tabId }, files: ["content-script.js"] });
+    await extensionApi.scripting.executeScript({ target: { tabId }, files: [contentScriptForUrl(activeTabUrl)] });
   } catch (error) {
     if (command.kind === "send_message" && error instanceof Error) error.retryable = true;
     throw error;
@@ -697,6 +818,10 @@ function executeCommand(command, browserId) {
 }
 
 async function isVoiceConversation(value) {
+  if (!value || providerForUrl(value) !== "chatgpt") return false;
+  // The new-chat URL is shared by all newly created workers; it is not a Voice conversation.
+  // A Voice tab may also be parked there before it receives a conversation URL.
+  if (voicePageUrl(value) === "https://chatgpt.com/") return false;
   const stored = await extensionApi.storage.local.get(["voiceConversationUrl", "serverVoiceConversationUrl", "voiceTabId", "voiceTabUrl"]);
   if (!value) return false;
   const current = conversationUrl(value);
@@ -830,7 +955,8 @@ async function executeCommandOnce(command, browserId) {
     return;
   }
 
-  const createsNewThread = command.kind === "send_message" && conversationUrl(targetUrl) === null;
+  const targetProvider = providerForUrl(targetUrl) ?? "chatgpt";
+  const createsNewThread = command.kind === "send_message" && (conversationUrl(targetUrl) === null || command.createChannel === true);
   let tabId;
   let created = false;
   let keepCreatedTab = false;
@@ -849,10 +975,6 @@ async function executeCommandOnce(command, browserId) {
     const acquired = observing || command.kind === "stop_thread" || (closed[closedKey] && (command.kind === "inspect_thread" || command.kind === "prepare_thread"))
       ? await findConversationTab(targetUrl)
       : await acquireAutomationTab(targetUrl, createsNewThread);
-    if (!acquired && command.kind === "stop_thread") {
-      await postResult({ commandId: command.id, browserId, kind: command.kind, ok: true, result: { status: "stopped", conversationUrl: targetUrl } });
-      return;
-    }
     if (!acquired) throw new Error("CHATGPT_TAB_UNAVAILABLE: The thread tab has closed or navigated away.");
     tabId = acquired.tab.id;
     if (command.kind === "stop_thread") {
@@ -863,7 +985,7 @@ async function executeCommandOnce(command, browserId) {
       }
     }
     created = acquired.created === true;
-    const existingConversation = conversationUrl(targetUrl);
+    const existingConversation = createsNewThread ? null : conversationUrl(targetUrl);
     if (created && existingConversation) {
       await rememberOwnedThreadTab(existingConversation, tabId);
       keepCreatedTab = true;
@@ -900,7 +1022,7 @@ async function executeCommandOnce(command, browserId) {
       await extensionApi.storage.local.set({ [revisionKey]: command.refreshRevision });
     }
 
-    if (!observing && command.kind !== "stop_thread") {
+    if (!observing && targetProvider === "chatgpt" && command.kind !== "stop_thread") {
       try {
         refreshed = await recoverPage(tabId, command.kind !== "send_message", command.kind === "send_message" ? command.id : undefined) || refreshed;
       } catch (error) {
@@ -941,7 +1063,7 @@ async function executeCommandOnce(command, browserId) {
       if (command.kind === "send_message" && error?.retryable !== true) throw error;
       await reloadPageAfterFailure(tabId, targetUrl);
       refreshed = true;
-      if (command.kind !== "stop_thread") await recoverPage(tabId, command.kind !== "send_message", command.kind === "send_message" ? command.id : undefined);
+      if (targetProvider === "chatgpt" && command.kind !== "stop_thread") await recoverPage(tabId, command.kind !== "send_message", command.kind === "send_message" ? command.id : undefined);
       response = await runPageCommand();
     }
 
@@ -972,7 +1094,7 @@ async function executeCommandOnce(command, browserId) {
     });
   } catch (error) {
     let errorMessage = error instanceof Error ? error.message : String(error);
-    if (command.kind === "inspect_thread" && !/^CHATGPT_RATE_LIMITED/.test(errorMessage)) {
+    if (command.kind === "inspect_thread" && !/^CHATGPT_(?:RATE_LIMITED|THREAD_INACCESSIBLE)/.test(errorMessage)) {
       await postResult({ commandId: command.id, browserId, kind: command.kind, ok: true,
         result: { status: "loading" } }).catch(() => undefined);
       return;
@@ -1079,6 +1201,7 @@ async function recoverPage(tabId, resume = true, commandId) {
 
 async function recoverPageOnce(tabId, recovery) {
   const currentUrl = (await extensionApi.tabs.get(tabId)).url;
+  if (providerForUrl(currentUrl) !== "chatgpt") return false;
   if (await syncAutomationPause(false, conversationUrl(currentUrl))) recovery.resume = false;
   if (await isVoiceConversation(currentUrl)) return false;
   const pauseKey = `threadPaused:${conversationUrl(currentUrl)}`;
@@ -1205,16 +1328,15 @@ async function pollCommands(generation, voiceOnly = false) {
     try {
       if (!voiceOnly) await reportClosedThreadTabs();
     } catch {
-      await sleep(1000);
-      continue;
+      // Rejected tab updates remain pending, but must not block executor registration.
     }
     const settings = await getSettings();
     const features = voiceOnly ? (settings.automationExecutor && settings.threadMessaging ? ["voice"] : []) : enabledAutomationFeatures(settings);
     if (voiceOnly && features.length === 0) return;
-    const tabs = !voiceOnly && (settings.threadSync || settings.errorRecovery) ? await extensionApi.tabs.query({ url: "https://chatgpt.com/*" }) : [];
+    const tabs = !voiceOnly && (settings.threadSync || settings.errorRecovery) ? await extensionApi.tabs.query({ url: SUPPORTED_TAB_PATTERNS }) : [];
     const openThreads = settings.threadSync ? [...new Set(tabs.map(tab => conversationUrl(tab.url)).filter(Boolean))] : [];
     for (const tab of tabs) {
-      if (!Number.isInteger(tab.id) || !conversationUrl(tab.url)) continue;
+      if (!Number.isInteger(tab.id) || !conversationUrl(tab.url) || providerForUrl(tab.url) !== "chatgpt") continue;
       const key = `pageRecovery:${tab.id}`;
       const saved = await extensionApi.storage.local.get(key);
       const healthCheckKey = `pageHealthCheckedAt:${tab.id}`;
@@ -1322,12 +1444,12 @@ extensionApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 async function scanExistingTabs() {
-  const tabs = await extensionApi.tabs.query({ url: "https://chatgpt.com/*" });
+  const tabs = await extensionApi.tabs.query({ url: SUPPORTED_TAB_PATTERNS });
   await Promise.allSettled(tabs.flatMap((tab) => {
     const tasks = [];
     if (Number.isInteger(tab.id)) {
       tasks.push(trackThreadTab(tab.id, tab.url));
-      tasks.push(extensionApi.scripting.executeScript({ target: { tabId: tab.id }, files: ["content-script.js"] }));
+      tasks.push(extensionApi.scripting.executeScript({ target: { tabId: tab.id }, files: [contentScriptForUrl(tab.url)] }));
       tasks.push(registerRalphConversation(tab.url, { title: tab.title }));
     }
     if (tab.active && typeof tab.url === "string") {

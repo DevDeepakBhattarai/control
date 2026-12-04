@@ -18,9 +18,19 @@ try {
     });
   }));
   const admitted = attempts.filter(result => result.status === "fulfilled").map(result => result.value);
-  assert.equal(admitted.length, 4, "two different parents may each reserve two child slots");
-  assert.equal(admitted.filter(job => job.parentThreadId === "parent-a").length, 2);
-  assert.equal(admitted.filter(job => job.parentThreadId === "parent-b").length, 2);
+  assert.equal(admitted.length, 8, "there is no cap on concurrent children per parent");
+  assert.equal(admitted.filter(job => job.parentThreadId === "parent-a").length, 4);
+  assert.equal(admitted.filter(job => job.parentThreadId === "parent-b").length, 4);
+  const manyRegistry = await SubagentJobRegistry.open(path.join(directory, "many"));
+  try {
+    for (let index = 0; index < 20; index++) {
+      await manyRegistry.create({ threadId: "many-parent-" + index });
+    }
+    assert.equal((await manyRegistry.create({ threadId: "twenty-first-parent" })).state, "pending",
+      "there is no global cap on active workers");
+  } finally {
+    await manyRegistry.close();
+  }
   const restartRoot = path.join(directory, "restart");
   beforeRestart = await SubagentJobRegistry.open(restartRoot);
   const interrupted = await beforeRestart.create({ threadId: "restart-parent", conversationUrl: "https://chatgpt.com/c/restart-parent" });
@@ -32,8 +42,17 @@ try {
   assert.equal((await afterRestart.job(interrupted.jobId)).state, "cancelled");
   await afterRestart.create({ threadId: "replacement-parent", conversationUrl: "https://chatgpt.com/c/replacement-parent" });
   await jobs.assignChild(admitted[0].jobId, { threadId: "child", conversationUrl: "https://chatgpt.com/c/child" });
-  await assert.rejects(jobs.create({ threadId: "child", conversationUrl: "https://chatgpt.com/c/child" }), /Only root/);
-  await jobs.complete(admitted[0].jobId, "Task complete");
+  const nested = await jobs.create({ threadId: "api:nested", parentJobId: admitted[0].jobId });
+  assert.equal(nested.parentThreadId, "child", "a worker's supplied parent job creates a true child task");
+  await jobs.assignChild(nested.jobId, { threadId: "grandchild", conversationUrl: "https://chatgpt.com/c/grandchild" });
+  const deep = await jobs.create({ threadId: "grandchild" });
+  await jobs.assignChild(deep.jobId, { threadId: "greatgrandchild", conversationUrl: "https://chatgpt.com/c/greatgrandchild" });
+  await assert.rejects(jobs.create({ threadId: "greatgrandchild" }), /depth limit/);
+  await assert.rejects(jobs.complete(admitted[0].jobId, "Outcome: passed\nToo early"), /active child tasks/);
+  await jobs.complete(deep.jobId, "Outcome: passed\nGrandchild verified");
+  await jobs.complete(nested.jobId, "Outcome: blocked\nIndependent dependency blocked");
+  assert.equal((await jobs.job(nested.jobId)).outcome, "blocked", "reports do not implicitly pass");
+  await jobs.complete(admitted[0].jobId, "Outcome: passed\nParent checked the child report");
   const replacement = await jobs.create({ threadId: "parent", conversationUrl: "https://chatgpt.com/c/parent" });
   await jobs.cancel(replacement.jobId);
   await assert.rejects(jobs.complete(replacement.jobId, "Late report"), /cancelled/);
@@ -134,12 +153,12 @@ try {
   const toolBus = new SupportCommandBus(undefined, 30, 15);
   registerChatGptAgents({ registerResource() {}, registerTool(name, definition, handler) { handlers.set(name, handler); } },
     toolBus, { async binding({ sessionId }) { return sessionId === "owner" ? parent : { threadId: "other" }; } },
-    batchJobs, { async ensurePrepared() {}, markPrepared() {} }, async () => {}, "grant");
+    batchJobs, registry, { async ensurePrepared() {}, markPrepared() {} }, async () => {}, "grant");
   try {
     assert.deepEqual([...handlers.keys()].sort(),
-      ["send_thread_message", "start_thread"],
-      "the ChatGPT connector retains explicit thread operations without task lifecycle tools");
-    for (const removed of ["start_subagent", "cancel_subagent", "list_subagents", "submit_subagent_result"]) {
+      ["thread"],
+      "one ChatGPT-facing tool handles conversations and task lifecycle");
+    for (const removed of ["start_thread", "send_thread_message", "start_subagent", "cancel_subagent", "list_subagents", "submit_subagent_result"]) {
       assert.equal(handlers.has(removed), false, `${removed} stays off the ChatGPT-facing tool surface`);
     }
     await batchJobs.recordPreparationFailure(waiting.jobId, "test cleanup");

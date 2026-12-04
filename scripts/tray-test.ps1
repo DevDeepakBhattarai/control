@@ -15,7 +15,7 @@ import path from 'node:path';
 const installationId = process.env.TRAY_TEST_FOREIGN === '1' ? 'another-installation' : createHash('sha256').update(path.resolve(import.meta.dirname, '..').toLowerCase()).digest('hex');
 createServer((req,res) => {
     res.setHeader('content-type','application/json');
-    res.end(JSON.stringify({ok:true,name:'local-codex',pid:process.pid,installationId}));
+    res.end(JSON.stringify({ok:true,name:'control',pid:process.pid,installationId}));
 }).listen($port,'127.0.0.1');
 "@
 Set-Content -LiteralPath (Join-Path $fixture 'scripts/start-browser.mjs') -Value ''
@@ -26,6 +26,25 @@ $checks = @'
     $foreignServer = $null
     $externalTunnel = $null
     try {
+        $previousClipboard = try { [System.Windows.Forms.Clipboard]::GetText() } catch { '' }
+        $pinNow = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        $expiredPin = @{ pin = '135790'; client = 'Old'; platform = 'ChatGPT'; createdAt = $pinNow + 5; expiresAt = $pinNow - 1 }
+        $livePin = @{ pin = '246810'; client = 'Tray test'; platform = 'Gemini'; createdAt = $pinNow; expiresAt = $pinNow + 60000 }
+        Set-Content -LiteralPath $consentPinPath -Value (@{ version = 1; pending = @($expiredPin, $livePin) } | ConvertTo-Json -Depth 4)
+        try {
+            [System.Windows.Forms.Clipboard]::Clear()
+            $pinItem.PerformClick()
+            # Clipboard reads can briefly lag a write while other apps observe it.
+            for ($attempt = 0; $attempt -lt 20; $attempt++) {
+                $copiedPin = [System.Windows.Forms.Clipboard]::GetText()
+                if ($copiedPin) { break }
+                Start-Sleep -Milliseconds 100
+            }
+        } finally {
+            if ($previousClipboard) { [System.Windows.Forms.Clipboard]::SetText($previousClipboard) } else { [System.Windows.Forms.Clipboard]::Clear() }
+            Remove-Item -LiteralPath $consentPinPath -Force
+        }
+        if ($copiedPin -ne '246810') { throw "The tray menu did not copy the pending OAuth consent PIN (clipboard: $copiedPin)." }
         $externalServer = Start-Process -FilePath $NodeExecutable -ArgumentList 'dist/server.js' -WorkingDirectory $connectorRoot -WindowStyle Hidden -PassThru
         $externalTunnel = Start-Process -FilePath $CloudflaredExecutable -ArgumentList @('tunnel', 'run', $TunnelName) -WindowStyle Hidden -PassThru
         Start-Sleep -Seconds 1
@@ -35,7 +54,12 @@ $checks = @'
         $pauseItem.PerformClick()
         if (!$externalServer.WaitForExit(5000) -or !$externalTunnel.WaitForExit(5000)) { throw 'Pause did not stop the adopted server and tunnel.' }
         Sync-Services
-        if ($serverProcess -or $tunnelProcess -or $timer.Enabled) { throw 'Paused services restarted.' }
+        if ($serverProcess -or $tunnelProcess) { throw 'Paused services restarted.' }
+        Remove-Item -LiteralPath $pausedPath -Force
+        Sync-Services
+        Start-Sleep -Seconds 1
+        if ($paused -or !$serverProcess -or $serverProcess.HasExited -or !$tunnelProcess -or $tunnelProcess.HasExited) { throw 'The launcher did not resume paused services.' }
+        $pauseItem.PerformClick()
         $resumeItem.PerformClick()
         Start-Sleep -Seconds 1
         if (!$serverProcess -or $serverProcess.HasExited -or !$tunnelProcess -or $tunnelProcess.HasExited) { throw 'Resume did not start services.' }
@@ -71,7 +95,7 @@ $checks = @'
         $lastTunnel = $tunnelProcess
         $quitItem.PerformClick()
         if (!$lastServer.HasExited -or !$lastTunnel.HasExited -or !(Test-Path -LiteralPath $pausedPath)) { throw 'Quit failed to stop services and preserve pause.' }
-        Write-Output 'PASS: existing server and tunnel adoption, pause/resume, tunnel toggle, crash recovery, foreign installation preservation, repeated error suppression, quit.'
+        Write-Output 'PASS: OAuth PIN copy, existing server and tunnel adoption, pause/resume, tunnel toggle, crash recovery, foreign installation preservation, repeated error suppression, quit.'
     } finally {
         foreach ($child in @($externalServer, $externalTunnel, $foreignServer)) {
             if ($child -and !$child.HasExited) { Stop-Process -Id $child.Id }

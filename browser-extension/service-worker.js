@@ -2,7 +2,7 @@ importScripts("config.js");
 
 const config = globalThis.LOCAL_CODEX_BROWSER_CONFIG;
 if (!config || typeof config.bridgeUrl !== "string" || typeof config.token !== "string") {
-  throw new Error("Local Codex browser bridge config is missing or invalid.");
+  throw new Error("Control Automation config is missing or invalid.");
 }
 
 const PROTOCOL_VERSION = 1;
@@ -17,6 +17,45 @@ let reconnectTimer = null;
 let reconnectAttempt = 0;
 const attachedTabs = new Set();
 const controlledTabs = new Set();
+const pageControlPorts = new Map();
+let pageCaptureQueue = Promise.resolve();
+let lastPageCaptureAt = 0;
+
+function captureControlledPage(tabId) {
+  const capture = pageCaptureQueue.then(async () => {
+    if (!controlledTabs.has(tabId)) throw new Error('Page capture requires a controlled tab.');
+    const tab = await chrome.tabs.get(tabId);
+    if (!/^https?:\/\//.test(tab.url ?? '')) throw new Error('Page capture supports ordinary HTTP and HTTPS pages only.');
+    await new Promise(resolve => setTimeout(resolve, Math.max(0, 550 - (Date.now() - lastPageCaptureAt))));
+    if (!controlledTabs.has(tabId)) throw new Error('Page control ended before capture.');
+    if ((await chrome.tabs.get(tabId)).url !== tab.url) throw new Error('The controlled page navigated before capture.');
+    const active = await chrome.tabs.query({ windowId: tab.windowId, active: true });
+    if (active[0]?.id !== tabId) throw new Error('Activate the controlled tab before page capture.');
+    lastPageCaptureAt = Date.now();
+    const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+    const after = await chrome.tabs.query({ windowId: tab.windowId, active: true });
+    if (after[0]?.id !== tabId || after[0].url !== tab.url || !controlledTabs.has(tabId)) {
+      throw new Error('The controlled page changed during capture; screenshot discarded.');
+    }
+    return { data: dataUrl.slice(dataUrl.indexOf(',') + 1) };
+  });
+  pageCaptureQueue = capture.catch(() => undefined);
+  return capture;
+}
+
+chrome.runtime.onConnect.addListener(port => {
+  if (port.name !== 'local-codex-page-control') return;
+  const tabId = port.sender?.tab?.id;
+  if (port.sender?.id !== chrome.runtime.id || port.sender?.frameId !== 0 || !controlledTabs.has(tabId)) {
+    port.disconnect();
+    return;
+  }
+  pageControlPorts.get(tabId)?.disconnect();
+  pageControlPorts.set(tabId, port);
+  port.onDisconnect.addListener(() => {
+    if (pageControlPorts.get(tabId) === port) pageControlPorts.delete(tabId);
+  });
+});
 
 function bridgeUrl() {
   const url = new URL(config.bridgeUrl);
@@ -92,6 +131,8 @@ function connect() {
     clearInterval(keepaliveTimer);
     keepaliveTimer = null;
     setBadge(false);
+    for (const tabId of controlledTabs) void sendOverlayCommand(tabId, 'hide');
+    controlledTabs.clear();
     scheduleReconnect();
   };
 }
@@ -172,7 +213,13 @@ function requireTabId(params) {
 
 async function ensureAttached(tabId) {
   if (attachedTabs.has(tabId)) return;
-  await chrome.debugger.attach({ tabId }, "1.3");
+  try {
+    await chrome.debugger.attach({ tabId }, "1.3");
+  } catch (error) {
+    // Chrome retains this extension's client across worker suspension. This
+    // error names an existing client owned by the same extension, so reuse it.
+    if (!(error instanceof Error) || !error.message.startsWith('Another debugger is already attached to the tab with id:')) throw error;
+  }
   attachedTabs.add(tabId);
 }
 
@@ -283,6 +330,21 @@ async function dispatchRequest(method, params) {
         ? { tabId, sessionId: params.sessionId }
         : { tabId };
       return await chrome.debugger.sendCommand(debuggee, params.method, params.commandParams ?? {});
+    }
+    case "page.command": {
+      const tabId = requireTabId(params);
+      if (!controlledTabs.has(tabId)) throw new Error('Page control requires a controlled tab.');
+      const tab = await chrome.tabs.get(tabId);
+      if (!/^https?:\/\//.test(tab.url ?? '')) throw new Error('Page control supports ordinary HTTP and HTTPS pages only.');
+      const response = await chrome.tabs.sendMessage(tabId, {
+        target: 'local-codex-page-control', command: params.command, params: params.commandParams ?? {},
+      }, { frameId: 0 });
+      if (!response?.ok) throw new Error(response?.error ?? 'The page control content script did not respond. Reload the updated Browser Bridge extension and the controlled page.');
+      return response.result;
+    }
+    case "page.capture": {
+      const tabId = requireTabId(params);
+      return await captureControlledPage(tabId);
     }
     case "overlay.show": {
       const tabId = requireTabId(params);
