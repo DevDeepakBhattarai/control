@@ -41,7 +41,7 @@ if ($TunnelProvider -eq 'tailscale') {
 if (!$StartupDirectory) { $StartupDirectory = [Environment]::GetFolderPath('Startup') }
 New-Item -ItemType Directory -Path $StartupDirectory -Force | Out-Null
 $startupDirectory = (Resolve-Path -LiteralPath $StartupDirectory).Path
-$shortcutPath = Join-Path $startupDirectory 'Local Computer Control MCP.lnk'
+$shortcutPath = Join-Path $startupDirectory 'Control.lnk'
 $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcutPath)
 $shortcut.TargetPath = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
 $shortcut.Arguments = ($arguments -join ' ')

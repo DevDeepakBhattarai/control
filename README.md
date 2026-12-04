@@ -1,6 +1,6 @@
-# Local Computer Control MCP Server
+# Control
 
-Local Computer Control is a local Model Context Protocol server that lets an authorized ChatGPT session operate a developer machine. It exposes terminal, process, file, image, browser, thread-sync and bounded task delegation while keeping the MCP server and browser bridges under the local user's control.
+Control is a local Model Context Protocol server that lets an authorized ChatGPT, Gemini, or Claude session operate a developer machine. It exposes terminal, process, file, image, browser, thread-sync and bounded task delegation while keeping the MCP server and browser bridges under the local user's control.
 
 The server is designed for powerful local automation. Tool calls run with the permissions of the user who started the server, so access is protected by OAuth, a local consent PIN, loopback-only defaults, scoped browser bridges, and revocable grants.
 
@@ -51,6 +51,10 @@ When `BROWSER_BRIDGE_ENABLED` is not `false`, the server also exposes:
 
 A normal browser workflow is `browser_open`, or `browser_tabs` followed by `browser_claim`, then `browser_snapshot` and actions, and finally `browser_release`.
 
+Chrome can reject debugger commands for an ordinary website containing another extension's protected frame. The bridge then uses its existing main-frame content script for structured page control. It preserves the protected frame and adds no permissions. Snapshots identify this mode with `controlMode: "page"` and list its limits. Supported operations include main-document snapshots, ordinary form actions, navigation, visible-viewport screenshots, and uploads through actual file inputs up to 32 MiB. Arbitrary evaluation, debugger diagnostics, drag, viewport emulation, video, full-page screenshots, folder uploads, and native chooser-button uploads remain unavailable in this mode. Leaving the restricted page restores full debugger control. The generated Browser Bridge extension and controlled page must be reloaded after updating its content scripts.
+
+In page mode, native caret movement works in text controls and option navigation works in single selects. Unsupported native shortcuts return an error. Locator waits require visibility. Pending page actions cancel when control ends or the extension worker disconnects. A top-level navigation, including a page link or form submission, probes debugger control again for the destination.
+
 ### Control an Electron app
 
 Start this server, then run `pnpm --filter desktop dev:agent` in the ALLWEONE checkout. Regular desktop development does not connect the automation bridge. Packaged builds refuse the bridge even when an automation flag is set. Electron connects outward to an authenticated loopback WebSocket. No debugging port opens in the app.
@@ -59,7 +63,9 @@ Use the existing `browser_*` tools for both apps. List with `browser_tabs`, choo
 
 The selected target stays selected across calls in the same authenticated ChatGPT session. Omit `tabId` on subsequent inspection, input, screenshot, viewport, dialog, upload, or evaluation calls. Listing targets and changing OS focus do not change selection. When a renderer disconnects, its old target rejects commands. List and claim it again after restarting the app. To follow external OAuth, explicitly claim the Chrome tab, then explicitly select the Electron target when returning.
 
-The server writes the Electron connection descriptor to `~/.win-codex/electron-browser-bridge.json`. The app accepts an override through `LOCAL_CODEX_ELECTRON_BRIDGE_DESCRIPTOR`. `ELECTRON_BRIDGE_PORT` defaults to `BROWSER_BRIDGE_PORT + 2` and must differ from the HTTP, Chrome, and thread-sync ports. The Electron token is separate from the Chrome extension token.
+Electron screenshots and recordings restore and show the selected window so Electron can paint the captured image.
+
+The server writes the Electron connection descriptor to `~/.control/electron-browser-bridge.json` (and mirrors it to the legacy `~/.win-codex/` path for Electron apps built before the rename). The app accepts an override through `LOCAL_CODEX_ELECTRON_BRIDGE_DESCRIPTOR`. `ELECTRON_BRIDGE_PORT` defaults to `BROWSER_BRIDGE_PORT + 2` and must differ from the HTTP, Chrome, and thread-sync ports. The Electron token is separate from the Chrome extension token.
 
 Run `pnpm electron-test` with `ELECTRON_CONTROL_APP_DIR` set to the absolute ALLWEONE `apps/desktop` directory to test the real adapter against isolated Electron processes. Run `pnpm browser-test` for the Chrome integration suite.
 
@@ -69,8 +75,7 @@ When `THREAD_SYNC_ENABLED` is not `false`, the server exposes:
 
 - `sync_current_thread` binds the ChatGPT conversation identifier supplied in request metadata to its URL once.
 - `get_current_thread_url` finishes a pending binding.
-- `start_thread` creates a standalone conversation on explicit user request. It adds no task or callback.
-- `send_thread_message` sends an explicitly requested message to an existing conversation.
+- `thread` handles creating a requested conversation, delegating, messaging, inspecting or waiting for a task, and stopping a thread. Agent-created conversations appear as Tasks; human-requested conversations appear as Threads. Task reports distinguish passed, failed, blocked, and unreported.
 
 Local agents delegate through [the blocking CLI or HTTP API](docs/agent-api.md). The request waits for the report. Include the revision in the specification. The CLI supplies a unique request ID, and retries with that ID reuse the saved job. Each caller group supports two pending assignments. The local caller requires no ChatGPT conversation binding.
 
@@ -198,7 +203,7 @@ pnpm dev
 
 The server generates a private unpacked extension under `.data/browser-extension`. The generated copy contains the loopback bridge endpoint and a random bridge token, so do not load the source `browser-extension` directory directly.
 
-1. Start Local Computer Control once so `.data/browser-extension` exists.
+1. Start Control once so `.data/browser-extension` exists.
 2. Open `chrome://extensions` in the Chrome profile that ChatGPT should control.
 3. Enable **Developer mode**.
 4. Click **Load unpacked** and select `.data/browser-extension`.
@@ -275,6 +280,24 @@ To start the controls at sign-in, install the startup entry:
 
 The default Cloudflare tunnel name is `local`. To use another name, run `pnpm tray my-tunnel` or `pnpm startup:install my-tunnel`. The tunnel must already have credentials and ingress configuration. ChatGPT and both generated extensions need their existing signed-in browser profile.
 
+### Launch from Windows or Raycast
+
+Run this script to start the tray, MCP server, browser support, and the `local` Cloudflare tunnel:
+
+```powershell
+	powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/start-app.ps1
+```
+
+The script resumes paused services and enables the tunnel. It reuses the running tray and waits up to 45 seconds for this installation's server to respond. Build the server and configure `.env` before the first launch.
+
+To install a Start Menu launcher and start the app, run:
+
+```powershell
+	powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/start-app.ps1 -InstallShortcut
+```
+
+Search for **Control** in Raycast or the Windows Start Menu. You can also add this repository's `scripts` folder in Raycast's **Settings > Script Commands > Add Script Directory** to use **Start Control** as a script command.
+
 To keep an existing Windows Tailscale startup configuration, use the provider-specific installer:
 
 ```powershell
@@ -305,14 +328,48 @@ Expose the local MCP listener through an HTTPS tunnel, then configure the ChatGP
 - Token URL: `https://your-domain.example/oauth/token`
 - Scope: `mcp:control`, unless `REQUIRED_SCOPE` is changed
 
-During authorization, read the fresh six-digit consent PIN from the local server terminal and enter it in the authorization page.
+During authorization, enter the fresh six-digit consent PIN on the authorization page. See [Find the consent PIN](#find-the-consent-pin).
+
+## Connect Gemini
+
+The same server works with Gemini. Gemini discovers the OAuth endpoints and registers itself, so no client ID or secret is needed.
+
+- **Gemini app** (gemini.google.com): open Settings → Connectors → **+ Custom**, enter `https://your-domain.example/mcp`, and leave the client ID and secret blank.
+- **Gemini CLI**: add the server to `~/.gemini/settings.json`, then run `/mcp auth local-codex` in the CLI.
+
+  ```json
+  { "mcpServers": { "local-codex": { "httpUrl": "https://your-domain.example/mcp" } } }
+  ```
+
+Gemini's callbacks (`https://oauth-redirect*.googleusercontent.com/r/...` and `/a/...`, and the Gemini Enterprise callback) are accepted even when `REQUIRE_EXACT_REDIRECT_URIS=true` pins the ChatGPT callback. Set `ALLOW_GEMINI_REDIRECTS=false` to turn this off. The Gemini CLI uses a loopback callback, which is always allowed. Gemini's persistent linking expects its refresh token not to be rotated, so clients that use Google's callbacks keep the same refresh token. Every other client still gets rotating refresh tokens.
+
+## Connect Claude
+
+The same server works with Claude. Claude discovers the OAuth endpoints and registers itself, so no client ID or secret is needed.
+
+- **Claude apps** (claude.ai, Claude Desktop, mobile, and Claude Duet): open Settings → Connectors → **Add custom connector**, enter `https://your-domain.example/mcp`, and leave the OAuth client ID and secret blank. Claude Duet uses the connectors on your Claude account, so once the connector is added it is available in Duet too.
+- **Claude Code**: run `claude mcp add --transport http local-codex https://your-domain.example/mcp`, then run `/mcp` in Claude Code and choose **Authenticate**.
+
+Claude's hosted callback (`https://claude.ai/api/mcp/auth_callback`, plus the `claude.com` variant) is accepted even when `REQUIRE_EXACT_REDIRECT_URIS=true` pins the ChatGPT callback. Set `ALLOW_CLAUDE_REDIRECTS=false` to turn this off. Claude Code uses a loopback callback on a new port for each sign-in. Loopback callbacks are always allowed and match a registered loopback callback on any port. Claude clients get rotating refresh tokens.
+
+When the client table reaches `MAX_OAUTH_CLIENTS`, a new registration replaces the oldest client that has no connection or sign-in in progress, so repeated sign-ins do not lock you out.
+
+## Find the consent PIN
+
+Each sign-in creates a fresh six-digit PIN that expires after 10 minutes. The quickest ways to get it:
+
+- **Windows tray**: right-click the tray icon and choose **Copy OAuth sign-in PIN**, then paste it. The tray does not show a notification for sign-ins.
+- **Any terminal**: run `pnpm pin`. It prints the newest pending PIN and copies it. Run `pnpm pin -- --watch` to wait for the next sign-in.
+- **Server terminal**: the PIN is still printed in the `OAUTH CONSENT PIN` banner.
+
+While a sign-in is pending, the PIN is also stored in `.data/runtime/oauth-consent-pin.json`. The file is removed once the request is approved, denied or expires, and whenever the server starts or stops.
 
 ## Security model
 
 The important boundaries are:
 
 - The main server binds to loopback unless `ALLOW_NON_LOOPBACK_BIND=true` is set.
-- OAuth uses PKCE and a fresh local six-digit consent PIN for each authorization request.
+- OAuth uses PKCE and a fresh local six-digit consent PIN for each authorization request. Pending PINs are only shown locally: in the server terminal, the tray, `pnpm pin`, and a file in the hardened `.data` directory.
 - Access tokens are short-lived. Refresh tokens rotate, and stored refresh tokens are hashed.
 - Public deployments can require exact OAuth redirect URIs.
 - The browser-control bridge and ChatGPT support bridge use separate private loopback credentials stored under `.data`.
@@ -358,6 +415,12 @@ Run the tunnel startup regression tests:
 
 ```powershell
 pnpm tunnel-test
+```
+
+Run the Gemini and Claude OAuth regression test:
+
+```powershell
+pnpm oauth-clients-test
 ```
 
 Run the security regression suite:

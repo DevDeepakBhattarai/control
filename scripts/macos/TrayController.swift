@@ -85,7 +85,7 @@ final class TrayController {
         guard lock >= 0 else { throw TrayError.message("Cannot open the menu bar lock.") }
         guard flock(lock, LOCK_EX | LOCK_NB) == 0 else {
             Darwin.close(lock)
-            throw TrayError.message("Local Codex is already in the menu bar for this installation.")
+            throw TrayError.message("Control is already in the menu bar for this installation.")
         }
     }
 
@@ -205,7 +205,7 @@ final class TrayController {
             let listeners = Set(try output("/usr/sbin/lsof", ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN", "-t"])
                 .split(whereSeparator: \.isNewline).compactMap { Int32($0) })
             let status = health()
-            if status?.ok == true && status?.name == "local-codex" {
+            if status?.ok == true && (status?.name == "control" || status?.name == "local-codex") {
                 if !alive(serverPID) {
                     guard status?.installationId == installationID else {
                         throw TrayError.message("Port \(port) belongs to another or older installation. Its server has been left running.")

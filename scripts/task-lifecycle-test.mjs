@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { SubagentJobRegistry } from "../dist/subagent-jobs.js";
-import { RalphRegistry, SupportCommandBus, ralphRegistrationHandler, taskActionHandler, startSubagentJob, ThreadPreparationCoordinator } from "../dist/chatgpt-support.js";
+import { RalphRegistry, SupportCommandBus, ralphRegistrationHandler, ralphThreadsGetHandler, taskActionHandler, startSubagentJob, ThreadPreparationCoordinator } from "../dist/chatgpt-support.js";
 const root = await mkdtemp(path.join(os.tmpdir(), "task-lifecycle-"));
 const token = "test-token";
 const threadId = "11111111-1111-4111-8111-111111111111";
@@ -31,6 +31,25 @@ try {
   const cancelled = await request(noBrowser, { action: "cancel" }, { jobId: stranded.jobId });
   assert.equal(cancelled.statusCode, 200, "cancelling must not require a live tab or browser");
   assert.equal((await jobs.job(stranded.jobId)).state, "cancelled");
+  assert.equal((await request(noBrowser, { action: "dismiss" }, { jobId: stranded.jobId })).statusCode, 200,
+    "a cancelled task can be dismissed without a worker or browser");
+  assert.ok((await jobs.job(stranded.jobId)).dismissedAt);
+  const restartedJobs = await SubagentJobRegistry.open(root);
+  assert.ok((await restartedJobs.job(stranded.jobId)).dismissedAt, "dismissal survives restart");
+  await restartedJobs.close();
+  const reported = await jobs.create({ threadId: "api:reported" });
+  await jobs.complete(reported.jobId, "Outcome: failed\nThe verification failed.");
+  assert.equal((await request(noBrowser, { action: "dismiss" }, { jobId: reported.jobId })).statusCode, 200);
+  assert.match(await readFile(reported.resultPath, "utf8"), /The verification failed/, "dismissal preserves the full report");
+  const pending = await jobs.create({ threadId: "api:pending-dismissal" });
+  assert.equal((await request(noBrowser, { action: "dismiss" }, { jobId: pending.jobId })).statusCode, 409,
+    "dismissal cannot hide pending work");
+  assert.equal((await jobs.job(pending.jobId)).dismissedAt, undefined);
+  const sidebar = await request(ralphThreadsGetHandler(registry, token, jobs), {});
+  assert.equal(sidebar.body.tasks.some(task => task.jobId === reported.jobId || task.jobId === stranded.jobId), false,
+    "dismissed results stay out of the sidebar response");
+  assert.ok(sidebar.body.tasks.some(task => task.jobId === pending.jobId), "pending work remains visible");
+  await jobs.cancel(pending.jobId);
   await registry.register(url, { agentCreated: true });
   const pauseJob = await jobs.create({ threadId: "api:paused-worker" });
   await jobs.assignChild(pauseJob.jobId, { threadId, conversationUrl: url });
@@ -88,5 +107,52 @@ try {
   await jobs.setPaused(pausedReport.jobId, false);
   await jobs.collectReport(pausedReport.jobId);
   assert.equal((await jobs.job(pausedReport.jobId)).state, "complete", "resume collects the waiting report");
+
+  const raceUrl = "https://chatgpt.com/c/44444444-4444-4444-8444-444444444444";
+  const raceJob = await jobs.create({ threadId: "api:stop-dispatch-race" });
+  await jobs.assignChild(raceJob.jobId, { threadId: raceUrl.split("/").at(-1), conversationUrl: raceUrl });
+  const resumeCommand = { feature: "threadMessaging", kind: "send_message", targetUrl: raceUrl, message: "Resume unfinished task" };
+  const claimedSend = commands.execute(resumeCommand);
+  void claimedSend.catch(() => {});
+  const claimed = await commands.claim("browser", ["threadMessaging"], 1000);
+  const queuedSend = commands.execute(resumeCommand);
+  void queuedSend.catch(() => {});
+  await new Promise(resolve => setImmediate(resolve));
+  const originalRevision = registry.externalRevision;
+  const entered = Promise.withResolvers();
+  const released = Promise.withResolvers();
+  registry.externalRevision = async () => { entered.resolve(); await released.promise; return undefined; };
+  const submittingSend = commands.execute(resumeCommand);
+  void submittingSend.catch(() => {});
+  try {
+    await entered.promise;
+    await jobs.requestStop(raceJob.jobId);
+    released.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(await commands.claim("other-browser", ["threadMessaging"], 0), undefined,
+      "stop intent fences both queued and concurrently submitting recovery messages");
+    await assert.rejects(submittingSend, /paused/);
+  } finally { released.resolve(); registry.externalRevision = originalRevision; }
+  const stop = commands.execute({ feature: "threadMessaging", kind: "stop_thread", targetUrl: raceUrl });
+  void stop.catch(() => {});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(await commands.claim("other-browser", ["threadMessaging"], 0), undefined,
+    "remote stop waits for a previously claimed send to finish, even on another executor");
+  commands.complete({ commandId: claimed.id, browserId: "browser", kind: "send_message", ok: true,
+    result: { status: "sent", conversationUrl: raceUrl } });
+  await claimedSend;
+  const stoppingCommand = await commands.claim("other-browser", ["threadMessaging"], 1000);
+  assert.equal(stoppingCommand.kind, "stop_thread");
+  commands.complete({ commandId: stoppingCommand.id, browserId: "other-browser", kind: "stop_thread", ok: true,
+    result: { status: "stopped", conversationUrl: raceUrl } });
+  await stop;
+  await jobs.cancel(raceJob.jobId);
+  commands.cancelThreadAutomation(raceUrl.split("/").at(-1));
+  await assert.rejects(queuedSend, /paused or cancelled/);
+  const stoppedStartup = await jobs.create({ threadId: "api:stopped-before-dispatch" });
+  await jobs.requestStop(stoppedStartup.jobId);
+  await assert.rejects(commands.execute({ feature: "threadMessaging", kind: "send_message",
+    targetUrl: "https://chatgpt.com/", taskJobId: stoppedStartup.jobId, message: "Start a worker" }), /startup is paused or cancelled/);
+  await jobs.cancel(stoppedStartup.jobId);
   console.log("PASS: task/thread pause, offline cancellation, startup cancellation race, paused reports, explicit resume");
 } finally { commands.close(); await jobs.close(); await rm(root, { recursive: true, force: true }); }

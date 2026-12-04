@@ -4,3 +4,6 @@ dist/
 .data/
 .audit-backup/
 *.log
+.review/
+work/
+media/

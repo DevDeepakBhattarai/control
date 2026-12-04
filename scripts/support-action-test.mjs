@@ -9,8 +9,14 @@ import { prepareThreadSync } from "../dist/thread-sync.js";
 // Load the generated package with its real config in a disposable MV3 profile.
 // Branded Chrome disables unpacked-extension command-line loading. Use Playwright Chromium.
 const directory = await mkdtemp(path.join(os.tmpdir(), "support-action-"));
-const server = createServer((req, res) => {
+const commandResults = [];
+const server = createServer(async (req, res) => {
 	if (req.url === "/chatgpt-support/commands/claim") { res.writeHead(204).end(); return; }
+	if (req.url === "/chatgpt-support/commands/result") {
+		let body = "";
+		for await (const chunk of req) body += chunk;
+		commandResults.push(JSON.parse(body));
+	}
 	res.setHeader("content-type", "application/json");
 	res.end(JSON.stringify({ threads: [], tasks: [], continuationEnabled: false }));
 });
@@ -41,6 +47,14 @@ try {
 	await page.goto(`chrome-extension://${extensionId}/popup.html?view=sidepanel`);
 	await page.getByRole("tab", { name: "Threads", exact: true }).waitFor();
 	assert.equal(await page.locator("body").getAttribute("data-view"), "sidepanel");
+	await worker.evaluate(async () => {
+		await chrome.storage.local.set({ automationExecutor: true, threadMessaging: true });
+		await executeCommandOnce({ id: "missing-worker-stop", feature: "threadMessaging", kind: "stop_thread",
+			targetUrl: "https://chatgpt.com/c/11111111-1111-4111-8111-111111111111" }, "test-browser");
+	});
+	const missingStop = commandResults.find(result => result.commandId === "missing-worker-stop");
+	assert.equal(missingStop?.ok, false, "a missing worker tab cannot acknowledge a remote stop");
+	assert.match(missingStop.error, /CHATGPT_TAB_UNAVAILABLE/);
 	console.log("Support action passed in actual MV3 Chromium: generated config, startup behavior, no popup, configured side panel, and sidebar page. Native toolbar click requires browser UI interaction.");
 } finally {
 	await context?.close();

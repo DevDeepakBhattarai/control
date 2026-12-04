@@ -93,6 +93,8 @@ export type BrowserActionEvent = {
 };
 
 export type BrowserSnapshot = {
+  controlMode?: "debugger" | "page";
+  limitations?: string[];
   tabId: number;
   snapshotId: string;
   epoch: number;
@@ -238,6 +240,7 @@ type PendingDownload = {
 };
 
 type BrowserTabState = {
+  pageControl?: boolean;
   ownership: "agent" | "claimed";
   parentTabId?: number;
   epoch: number;
@@ -417,7 +420,13 @@ class BrowserBridge {
       clearTimeout(pending.timer);
       this.pending.delete(response.id);
       if (response.ok) pending.resolve(response.result);
-      else pending.reject(new Error(response.error?.message ?? "Browser bridge request failed."));
+      else {
+        let message = response.error?.message ?? "Browser bridge request failed.";
+        if (message.includes("Cannot access a chrome-extension:// URL of different extension")) {
+          message += ". Chrome blocks debugger access to an extension page or embedded extension frame. File URL access does not change this restriction.";
+        }
+        pending.reject(new Error(message));
+      }
       return;
     }
 
@@ -580,7 +589,7 @@ export class BrowserService {
           returnByValue: false, objectGroup,
         });
         if (!prototype.exceptionDetails && typeof prototype.result?.value === "number" && prototype.result.value > 0) return;
-        if (prototype.exceptionDetails || !prototype.result?.objectId) throw new Error("Voice audio observer is unavailable. Reload Local Codex Support.");
+        if (prototype.exceptionDetails || !prototype.result?.objectId) throw new Error("Voice audio observer is unavailable. Reload Control Support.");
         const peers = await this.sendCdp<{ objects: { objectId: string } }>(tabId, "Runtime.queryObjects", {
           prototypeObjectId: prototype.result.objectId, objectGroup,
         });
@@ -603,17 +612,23 @@ export class BrowserService {
   }
 
   async open(input: { url?: string; active?: boolean; newWindow?: boolean }) {
-    if (input.url) validateNavigationUrl(input.url);
+    const url = input.url ?? "about:blank";
+    validateNavigationUrl(url);
     await this.ensureConnected();
     const tab = await this.bridge.request<BrowserTab>("tabs.open", {
-      ...(input.url ? { url: input.url } : {}),
+      url,
       active: input.active !== false,
       newWindow: input.newWindow === true,
     });
     this.createState(tab.id, "agent");
-    await this.ensureAttached(tab.id);
-    if (input.url) await this.waitForPageReady(tab.id, DEFAULT_ACTION_TIMEOUT_MS);
-    return await this.snapshot(tab.id, false);
+    try {
+      await this.ensureAttached(tab.id);
+      await this.waitForPageReady(tab.id, DEFAULT_ACTION_TIMEOUT_MS);
+      return await this.snapshot(tab.id, false);
+    } catch (error) {
+      await this.finishTab(tab.id).catch(() => undefined);
+      throw error;
+    }
   }
 
   async snapshot(tabId?: number, includeScreenshot = true): Promise<BrowserSnapshotResult> {
@@ -635,7 +650,10 @@ export class BrowserService {
       await this.ensureAttached(input.tabId);
       const directory = path.resolve(this.dataDirectory, "recordings", input.jobId ?? "manual");
       await mkdir(directory, { recursive: true });
-      const first = await this.sendCdp<{ data: string }>(input.tabId, "Page.captureScreenshot", { format: "jpeg", quality: 75 });
+      if (this.bridge instanceof ElectronBridge) await this.bridge.request("tabs.activate", { tabId: input.tabId });
+      const first = await this.sendCdp<{ data: string }>(input.tabId, "Page.captureScreenshot", {
+        format: "jpeg", quality: 75,
+      });
       const video = await startVideo(path.join(directory, `${randomUUID()}.webm`), first.data, () => {
         void this.sendCdp(input.tabId, "Page.stopScreencast").catch(() => undefined);
       });
@@ -664,12 +682,20 @@ export class BrowserService {
     return await this.withTabLock(input.tabId, async () => {
       await this.ensureAttached(input.tabId);
       if (input.fullPage && input.clip) throw new Error("Use fullPage or clip, not both.");
+      if (this.state(input.tabId).pageControl && (input.fullPage || input.clip)) {
+        throw new Error("Full-page and clipped screenshots require Chrome debugger access on this page.");
+      }
       let clip = input.clip;
+      if (this.bridge instanceof ElectronBridge) {
+        await this.bridge.request("tabs.activate", { tabId: input.tabId });
+      }
       if (input.fullPage) {
         const metrics = await this.sendCdp<{ cssContentSize: { x: number; y: number; width: number; height: number } }>(input.tabId, "Page.getLayoutMetrics");
         clip = metrics.cssContentSize;
       }
-      const result = await this.sendCdp<{ data: string }>(input.tabId, "Page.captureScreenshot", {
+      const result = this.state(input.tabId).pageControl
+        ? await this.capturePageScreenshot(input.tabId, input.fullPage === true || Boolean(input.clip))
+        : await this.sendCdp<{ data: string }>(input.tabId, "Page.captureScreenshot", {
         format: "png", captureBeyondViewport: !!clip, ...(clip ? { clip: { ...clip, scale: 1 } } : {}),
       });
       if (input.jobId && !/^[0-9a-f-]{36}$/i.test(input.jobId)) throw new Error("Invalid screenshot job ID.");
@@ -709,6 +735,7 @@ export class BrowserService {
     this.requireControlled(resolvedTabId);
     return await this.withTabLock(resolvedTabId, async () => {
       await this.ensureAttached(resolvedTabId);
+      if (this.state(resolvedTabId).pageControl) throw new Error("Arbitrary JavaScript evaluation is unavailable on a debugger-restricted page. Use structured page actions.");
       const value = await this.evaluateExpression(resolvedTabId, expression, awaitPromise);
       this.recordAction(resolvedTabId, "evaluate", truncate(String(expression), 160));
       return {
@@ -755,7 +782,23 @@ export class BrowserService {
         return await this.captureSnapshot(tabId, false);
       }
 
-      await this.ensureAttached(tabId);
+      // Navigation must be able to leave a page that Chrome refuses to debug.
+      if (input.action !== "navigate") await this.ensureAttached(tabId);
+      if (this.state(tabId).pageControl && !["navigate", "back", "forward", "reload"].includes(input.action)) {
+        if (input.action === "type") requireString(input.text, "text", true);
+        if (input.action === "press") requireString(input.key, "key");
+        if (input.action === "check" && typeof input.checked !== "boolean") throw new Error("check requires checked=true or checked=false.");
+        if (input.action === "select" && (!input.values?.length || input.values.some(value => typeof value !== "string"))) throw new Error("select requires option values.");
+        if (input.action === "wait" && !input.ref && !input.locator && !input.waitForText && !input.waitForUrlIncludes) {
+          throw new Error("wait requires ref/locator, waitForText, or waitForUrlIncludes.");
+        }
+        const locator = this.resolveLocator(tabId, input, true);
+        await this.pageCommand(tabId, "action", { ...input, locator, timeoutMs });
+        this.recordAction(tabId, input.action, locator);
+        this.invalidateRefs(tabId);
+        await sleep(100);
+        return await this.captureSnapshot(tabId, false);
+      }
       switch (input.action) {
         case "navigate":
           await this.navigate(tabId, requireString(input.url, "url"), timeoutMs);
@@ -820,6 +863,7 @@ export class BrowserService {
           await this.waitFor(tabId, input, timeoutMs);
           break;
       }
+      await this.ensureAttached(tabId);
       await sleep(100);
       return await this.captureSnapshot(tabId, false);
     });
@@ -867,6 +911,23 @@ export class BrowserService {
 
     return await this.withTabLock(tabId, async () => {
       await this.ensureAttached(tabId);
+      if (this.state(tabId).pageControl) {
+        if (selection.directory) throw new Error("Folder upload requires Chrome debugger access on this page.");
+        const metadata = await Promise.all(files.map(file => stat(file)));
+        if (metadata.reduce((total, file) => total + file.size, 0) > 32 * 1024 * 1024) {
+          throw new Error("Uploads on debugger-restricted pages are limited to 32 MiB per selection by the content-script transport.");
+        }
+        const payload = await Promise.all(files.map(async (file, index) => ({
+          name: path.basename(file), lastModified: metadata[index]!.mtimeMs,
+          type: ({ ".wav": "audio/wav", ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".ogg": "audio/ogg", ".webm": "video/webm" } as Record<string, string>)[path.extname(file).toLowerCase()] ?? "",
+          data: (await readFile(file)).toString("base64"),
+        })));
+        await this.pageCommand(tabId, "upload", { locator: selector, files: payload, timeoutMs });
+        this.recordAction(tabId, "upload", `${files.length} file(s) via ${selector}`);
+        this.invalidateRefs(tabId);
+        await sleep(100);
+        return { files, snapshot: (await this.captureSnapshot(tabId, false)).snapshot };
+      }
       const directFileInput = await this.fileInputBackendNodeId(tabId, selector);
       if (directFileInput !== undefined) {
         validateUploadMode(selection, directFileInput.directory ? "selectFolder" : directFileInput.multiple ? "selectMultiple" : "selectSingle");
@@ -1047,6 +1108,9 @@ export class BrowserService {
       pending = { resolve, reject, timer };
       this.fileChooserWaiters.set(tabId, pending);
     });
+    // The click can still be waiting for its locator when this timer rejects.
+    // Observe it now and preserve the rejection for the caller's later await.
+    void promise.catch(() => undefined);
     const cancel = () => {
       if (this.fileChooserWaiters.get(tabId) !== pending) return;
       clearTimeout(pending.timer);
@@ -1080,6 +1144,8 @@ export class BrowserService {
       };
       this.downloadWaiters.add(pending);
     });
+    // Download delivery can time out before its trigger finishes clicking.
+    void promise.catch(() => undefined);
     const cancel = () => {
       if (!this.downloadWaiters.delete(pending)) return;
       clearTimeout(pending.timer);
@@ -1107,10 +1173,16 @@ export class BrowserService {
 
   private async ensureAttached(tabId: number) {
     const state = this.state(tabId);
+    if (state.pageControl) return;
     if (state.attached) return;
     if (state.attaching) return await state.attaching;
     const attaching = (async () => {
-      await this.bridge.request("debugger.attach", { tabId });
+      try {
+        await this.bridge.request("debugger.attach", { tabId });
+      } catch (error) {
+        if (await this.enablePageControl(tabId, error)) return;
+        throw error;
+      }
       state.attached = true;
       const domains = ["Runtime.enable", "Accessibility.enable", "Network.enable", "Log.enable", "Page.enable"];
       await Promise.all(
@@ -1128,16 +1200,48 @@ export class BrowserService {
     }
   }
 
+  private async pageCommand<T = Record<string, unknown>>(tabId: number, command: string, commandParams: Record<string, unknown> = {}) {
+    const timeoutMs = Math.max(DEFAULT_REQUEST_TIMEOUT_MS,
+      typeof commandParams.timeoutMs === "number" ? clampTimeout(commandParams.timeoutMs) + 1_000 : DEFAULT_REQUEST_TIMEOUT_MS);
+    try {
+      return await this.bridge.request<T>("page.command", { tabId, command, commandParams }, timeoutMs);
+    } catch (error) {
+      if (command === "action") await this.pageCommand(tabId, "cancel").catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private async capturePageScreenshot(tabId: number, beyondViewport = false) {
+    if (beyondViewport) throw new Error("Full-page and clipped screenshots require Chrome debugger access on this page.");
+    await this.bridge.request("tabs.activate", { tabId });
+    return await this.bridge.request<{ data: string }>("page.capture", { tabId });
+  }
+
+  private async enablePageControl(tabId: number, error: unknown) {
+    if (this.bridge instanceof ElectronBridge || !(error instanceof Error) ||
+      !error.message.includes("Cannot access a chrome-extension:// URL of different extension")) return false;
+    // Chrome's content-script API still permits the ordinary main document.
+    // Keep protected extension frames untouched and do not retry their debugger.
+    await this.bridge.request("overlay.show", { tabId });
+    await this.pageCommand(tabId, "identity");
+    this.state(tabId).pageControl = true;
+    return true;
+  }
+
   private async sendCdp<T = Record<string, unknown>>(
     tabId: number,
     method: string,
     commandParams: Record<string, unknown> = {},
   ) {
-    return await this.bridge.request<T>("debugger.command", {
-      tabId,
-      method,
-      commandParams,
-    });
+    try {
+      return await this.bridge.request<T>("debugger.command", {
+        tabId,
+        method,
+        commandParams,
+      });
+    } catch (error) {
+      throw new Error(`${method}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    }
   }
 
   private async evaluateExpression<T = unknown>(tabId: number, expression: string, awaitPromise = true) {
@@ -1203,6 +1307,7 @@ export class BrowserService {
 
   private async navigate(tabId: number, url: string, timeoutMs: number) {
     validateNavigationUrl(url);
+    this.state(tabId).pageControl = false;
     await this.bridge.request("tabs.navigate", { tabId, url });
     this.invalidateRefs(tabId);
     this.recordAction(tabId, "navigate", url);
@@ -1210,6 +1315,7 @@ export class BrowserService {
   }
 
   private async historyNavigation(tabId: number, direction: "back" | "forward", timeoutMs: number) {
+    this.state(tabId).pageControl = false;
     await this.bridge.request(`tabs.${direction}`, { tabId });
     this.invalidateRefs(tabId);
     this.recordAction(tabId, direction);
@@ -1217,6 +1323,7 @@ export class BrowserService {
   }
 
   private async reload(tabId: number, bypassCache: boolean, timeoutMs: number) {
+    this.state(tabId).pageControl = false;
     await this.bridge.request("tabs.reload", { tabId, bypassCache });
     this.invalidateRefs(tabId);
     this.recordAction(tabId, "reload", bypassCache ? "bypass cache" : undefined);
@@ -1565,21 +1672,33 @@ export class BrowserService {
   }
 
   private async captureSnapshot(tabId: number, includeScreenshot: boolean): Promise<BrowserSnapshotResult> {
+    await this.ensureAttached(tabId);
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const state = this.state(tabId);
       const startingEpoch = state.epoch;
-      const page = await this.evaluateExpression<{
+      type Page = {
         url: string;
         title: string;
         loading: boolean;
         visibleText: string;
         interactiveElements: Array<Omit<BrowserInteractiveElement, "ref">>;
-      }>(tabId, PAGE_SNAPSHOT_EXPRESSION);
+      };
+      const page = await (async () => {
+        if (state.pageControl) return await this.pageCommand<Page>(tabId, "snapshot");
+        try {
+          return await this.evaluateExpression<Page>(tabId, PAGE_SNAPSHOT_EXPRESSION);
+        } catch (error) {
+          if (!await this.enablePageControl(tabId, error)) throw error;
+          return await this.pageCommand<Page>(tabId, "snapshot");
+        }
+      })();
 
+      // Hidden Electron windows can answer DOM requests while their compositor is suspended.
+      if (includeScreenshot && this.bridge instanceof ElectronBridge) await this.bridge.request("tabs.activate", { tabId });
       const [axResponse, screenshotResponse] = await Promise.all([
-        this.sendCdp<{ nodes?: CdpAxNode[] }>(tabId, "Accessibility.getFullAXTree").catch(() => ({ nodes: [] })),
+        state.pageControl ? Promise.resolve({ nodes: [] }) : this.sendCdp<{ nodes?: CdpAxNode[] }>(tabId, "Accessibility.getFullAXTree").catch(() => ({ nodes: [] })),
         includeScreenshot
-          ? this.sendCdp<{ data?: string }>(tabId, "Page.captureScreenshot", {
+          ? state.pageControl ? this.capturePageScreenshot(tabId) : this.sendCdp<{ data?: string }>(tabId, "Page.captureScreenshot", {
               format: "png",
               fromSurface: true,
               captureBeyondViewport: false,
@@ -1603,6 +1722,13 @@ export class BrowserService {
       const dimensions = screenshotBuffer ? pngDimensions(screenshotBuffer) : undefined;
       const relatedTabs = await this.relatedTabs(tabId);
       const snapshot: BrowserSnapshot = {
+        controlMode: state.pageControl ? "page" : "debugger",
+        ...(state.pageControl ? { limitations: [
+          "Only the ordinary main document is controlled; protected extension frames remain inaccessible.",
+          "Debugger accessibility, network, and console diagnostics are unavailable. Screenshots capture the visible viewport.",
+          "Uploads require a file input, up to 32 MiB; folder and chooser-button uploads require debugger access.",
+          "Arbitrary evaluation, drag, viewport emulation, and video recording require debugger access.",
+        ] } : {}),
         tabId,
         snapshotId,
         epoch: state.epoch,
@@ -1632,6 +1758,7 @@ export class BrowserService {
   }
 
   private async pageIdentity(tabId: number) {
+    if (this.state(tabId).pageControl) return await this.pageCommand<{ url: string; title: string }>(tabId, "identity");
     return await this.evaluateExpression<{ url: string; title: string }>(
       tabId,
       "({ url: location.href, title: document.title })",
@@ -1652,15 +1779,25 @@ export class BrowserService {
 
   private async waitForPageReady(tabId: number, timeoutMs: number) {
     const startedAt = Date.now();
+    let lastError: unknown;
     while (Date.now() - startedAt <= timeoutMs) {
-      const tab = await this.bridge.request<BrowserTab>("tabs.get", { tabId }).catch(() => undefined);
-      if (tab?.status === "complete") {
-        const ready = await this.evaluateExpression<string>(tabId, "document.readyState").catch(() => "loading");
-        if (ready !== "loading") return;
+      try {
+        const tab = await this.bridge.request<BrowserTab>("tabs.get", { tabId });
+        if (tab.status === "complete") {
+          const ready = this.state(tabId).pageControl
+            ? (await this.pageCommand<{ readyState: string }>(tabId, "identity")).readyState
+            : await this.evaluateExpression<string>(tabId, "document.readyState");
+          if (ready !== "loading") return;
+        }
+      } catch (error) {
+        if (await this.enablePageControl(tabId, error)) continue;
+        if (error instanceof Error && /Cannot access a chrome(?:-extension)?:\/\//.test(error.message)) throw error;
+        lastError = error;
       }
       await sleep(100);
     }
-    throw new Error(`Browser navigation did not become ready within ${timeoutMs}ms.`);
+    const detail = lastError instanceof Error ? ` ${lastError.message}` : "";
+    throw new Error(`Browser navigation did not become ready within ${timeoutMs}ms.${detail}`, { cause: lastError });
   }
 
   private recordAction(tabId: number, action: string, detail?: string) {
@@ -1683,6 +1820,12 @@ export class BrowserService {
   private handleBridgeEvent(event: BridgeEvent) {
     if (event.event === "disconnected") {
       for (const tabId of this.recordings.keys()) void this.stopRecording(tabId).catch(console.error);
+      for (const [tabId, state] of this.states) {
+        state.attached = false;
+        state.attaching = undefined;
+        state.pageControl = false;
+        this.invalidateRefs(tabId);
+      }
       return;
     }
     if (event.event === "downloadCreated" || event.event === "downloadChanged") {
@@ -1731,11 +1874,16 @@ export class BrowserService {
       void this.stopRecording(tabId).catch(console.error);
       state.attached = false;
       state.attaching = undefined;
+      state.pageControl = false;
       this.invalidateRefs(tabId);
       return;
     }
     if (event.event === "tabUpdated") {
-      if (event.changeInfo?.url || event.changeInfo?.status === "loading") this.invalidateRefs(tabId);
+      if (event.changeInfo?.url || event.changeInfo?.status === "loading") {
+        state.pageControl = false;
+        state.attached = false;
+        this.invalidateRefs(tabId);
+      }
       return;
     }
     if (event.event !== "debugger" || !event.method) return;
@@ -2137,14 +2285,16 @@ export async function createUnifiedBrowserService(input: {
       prepareExtension: false,
     });
     const token = await loadOrCreateBridgeToken(path.join(input.dataDirectory, "electron"));
-    const descriptorPath = input.descriptorPath ?? path.join(homedir(), ".win-codex", "electron-browser-bridge.json");
-    const descriptorDirectory = path.dirname(descriptorPath);
-    await mkdir(descriptorDirectory, { recursive: true });
-    await writeFile(
-      descriptorPath,
-      `${JSON.stringify({ bridgeUrl: `ws://${host}:${input.electronPort}`, token }, null, 2)}\n`,
-      { encoding: "utf8", mode: 0o600 },
-    );
+    const descriptorPath = input.descriptorPath ?? path.join(homedir(), ".control", "electron-browser-bridge.json");
+    const descriptor = `${JSON.stringify({ bridgeUrl: `ws://${host}:${input.electronPort}`, token }, null, 2)}\n`;
+    // Electron apps built before the rename still read the pre-rename default location.
+    const descriptorPaths = input.descriptorPath
+      ? [descriptorPath]
+      : [descriptorPath, path.join(homedir(), ".win-codex", "electron-browser-bridge.json")];
+    for (const target of descriptorPaths) {
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, descriptor, { encoding: "utf8", mode: 0o600 });
+    }
     return new UnifiedBrowserService(chrome, electron, descriptorPath);
   } catch (error) {
     await Promise.all([chrome.close(), electron?.close()]);
@@ -2183,6 +2333,13 @@ async function prepareBrowserExtension(dataDirectory: string, bridgeUrl: string,
     copyFile(path.join(sourceDirectory, "manifest.json"), path.join(extensionDirectory, "manifest.json")),
     copyFile(path.join(sourceDirectory, "service-worker.js"), path.join(extensionDirectory, "service-worker.js")),
     copyFile(path.join(sourceDirectory, "control-overlay.js"), path.join(extensionDirectory, "control-overlay.js")),
+    (async () => {
+      const [install, control] = await Promise.all([
+        getPlaywrightInstallExpression(), readFile(path.join(sourceDirectory, "page-control.js"), "utf8"),
+      ]);
+      await writeFile(path.join(extensionDirectory, "page-control.js"),
+        `globalThis.__localCodexInstallPageRuntime = () => ${install};\nglobalThis.__localCodexPageSnapshot = () => ${PAGE_SNAPSHOT_EXPRESSION};\n${control}`, { mode: 0o600 });
+    })(),
     copyFile(path.join(sourceDirectory, "content-script.js"), path.join(extensionDirectory, "content-script.js")),
     copyFile(path.join(sourceDirectory, "cursor.svg"), path.join(extensionDirectory, "cursor.svg")),
     copyFile(path.join(sourceDirectory, "empty.svg"), path.join(extensionDirectory, "empty.svg")),

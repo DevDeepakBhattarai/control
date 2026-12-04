@@ -1,47 +1,53 @@
-# Delegate a bounded assignment to ChatGPT
+# Delegate with one thread workflow
 
-Use delegation for a review, browser work, or application testing. For a large task, you may delegate a small, independent assignment. Keep planning and implementation in the parent. Run diagnosis, reproduction, and evidence collection in the parent unless the user assigns them to a worker.
+The conversation receiving a task owns delivery. It may delegate independent work while keeping one writer per branch or checkout. A reviewer stays read-only and may ask a separate judge to examine difficult findings. A judge does not delegate another general review.
 
-## Write and run the assignment
+## ChatGPT-facing thread tool
 
-1. Write a specification file with the absolute workspace, revision, commands or URLs, expected results, permitted changes, and required report contents.
-2. Run the CLI from the assignment's workspace.
+Use the single thread tool.
 
-```powershell
-	node D:/Coding/Experiments/local-windows-control-mcp/dist/cli.js run --file ABSOLUTE_SPEC_PATH
-```
+- create: start a separate conversation when the user asks for one. It appears under Threads.
+- delegate: start an independent assignment. Supply message and, for reliable retries, requestId. It appears under Tasks and returns a jobId immediately.
+- inspect: read the latest status and full report for a task owned by this conversation or one of its descendants. For conversation inspection, use targetUrl.
+- wait: wait up to 25 seconds for a task using jobId and optional waitSeconds. A pending response is not a failure or completion.
+- message: send to an existing conversation identified by targetUrl. Inspect uncertain delivery before sending again.
+- stop: stop an owned task using jobId or an owned conversation using targetUrl. Finish or cancel active children before their parent. A stop request blocks new children and automatic recovery until the remote stop is acknowledged. A failed remote stop remains pending and retryable. A startup with no known child URL reports local cancellation with an unknown remote-stop result.
 
-3. Keep the parent turn active until the command returns. If the shell runner yields a session, wait on that same command. The CLI holds one HTTP request while the server watches for the worker's report.
-4. Read the returned JSON and the complete report. Evaluate observed results and blockers against the assignment. Implement confirmed fixes in the parent.
+For a worker delegating through the ChatGPT thread tool, sync its own conversation first; the supplied parentJobId must match that bound worker. When using the blocking local CLI, use the supplied --parent-job-id flag. The loopback CLI/API are trusted operator-level interfaces with a shared local bearer token, not per-worker security sandboxes. Do not share that token with untrusted processes or agents. The service also associates sessions that have an explicit thread binding. Workers can delegate up to depth 3. There is no cap on concurrent children per parent or on active workers. Report results and code review still need independent judgment. Do not delegate when direct work is cheaper.
 
-The CLI loads configuration from its installation directory, so you can run it from another workspace. It uses the caller's thread identifier when available, otherwise the workspace directory, to group assignments. It creates a unique request ID and prints recovery details. The service opens a normal worker chat and supplies the completion path. The caller does not bind or sync a conversation.
+The service uses a single ChatGPT thread transport for both cases. Task metadata tracks the parent, report, and lifecycle. Human-created conversations appear under Threads, and delegated conversations under Tasks. Those are UI classifications, not different message-delivery mechanisms.
 
-The service checks unfinished workers every 3 minutes by default. The RALPH check interval controls this timer. It waits while a worker runs and resumes an idle worker that has not published its report. After report collection, the service closes the worker's tab. Reports remain in the local task directory. The parent keeps waiting through recovery.
+A task report begins with one of Outcome: passed, Outcome: failed, or Outcome: blocked. The state complete only means that a report was collected. Missing outcome means unreported, not passed. Always read the evidence.
 
-## Finish as a worker
+## Blocking CLI for local coding agents
 
-Execute the assigned specification yourself with the tools available to you. Record the tested revision, expected and observed results, failures, evidence paths, and blockers.
+Write a bounded assignment specification with workspace, immutable revision when relevant, permitted changes, tests or URLs, and a required report. Run:
 
-Write the complete report to the temporary path supplied in the assignment. Rename that file to the supplied final report path. The rename signals completion. Publish a report even when a check fails or access is blocked. End your turn after publication.
+    node D:/Coding/Experiments/control/dist/cli.js run --file ABSOLUTE_SPEC_PATH
 
-## Recover an interrupted connection
+A worker can delegate one of its own independent assignments:
 
-Use the job ID printed to stderr to wait for the existing assignment:
+    node D:/Coding/Experiments/control/dist/cli.js run --file CHILD_SPEC_PATH --parent-job-id ASSIGNED_JOB_UUID
 
-```powershell
-	node D:/Coding/Experiments/local-windows-control-mcp/dist/cli.js wait JOB_ID
-```
+Keep the caller active while the CLI holds the request. The CLI prints job and request IDs. A disconnected caller recovers the same assignment with wait JOB_ID, or with the original request ID when the job ID was not received. Never retry an uncertain dispatch with a new ID. Reports are written to the supplied temporary filename and renamed to the final report path. A blocked or failed outcome makes the CLI exit nonzero; older reports without an explicit outcome are still readable for compatibility.
 
-If the connection failed before a job ID arrived, rerun from the same workspace with the printed request ID:
+## Completion and recovery
 
-```powershell
-	node D:/Coding/Experiments/local-windows-control-mcp/dist/cli.js run --file ABSOLUTE_SPEC_PATH --request-id PRINTED_REQUEST_ID
-```
+Inspect the worker's report, observed checks, and blockers. Do not treat a report as acceptance. If the service restarts, it reloads job records and reports, and marks incomplete pre-send startups for inspection. A missing final file is not success. Cancellation does not undo code changes made by the worker. Preserve source and account state unless the assignment explicitly authorizes changes.
 
-The service reuses the assignment without sending a second worker message. If you change caller or workspace during recovery, use the printed job ID with `wait`.
+The Support extension displays working Tasks and up to twenty recent completed/cancelled task results separately, with badges for reported outcomes. A passed report still requires the caller's assessment. Human-started conversations remain under Threads. Stop or pause controls apply to the same underlying conversations. Direct CLI callers need access to the authenticated loopback API on this machine.
 
-A failed or uncertain startup returns `preparationError` and a nonzero CLI exit code. Inspect the saved job and worker before another assignment. The Support extension retains operator cancellation for abandoned jobs. A closed temporary chat cannot be reopened. Cancel an abandoned assignment after confirming that its worker has stopped.
+## Multi-provider CLI (ChatGPT, Gemini, Claude Duet)
 
-A recovery wait returns a definite pre-send startup failure. It continues waiting after an uncertain send because the existing worker may still publish its report.
+Use `control-agent` (or `node dist/cli.js`) to delegate tracked jobs or message any of the three web apps directly from the CLI:
 
-Remote callers need their own authenticated connection to this machine's loopback API. The CLI does not provide remote transport.
+- Delegate a tracked worker with file-rename completion:
+  - `node dist/cli.js run --provider gemini --file SPEC.md`
+  - `node dist/cli.js run --provider claude-duet --channel-name pr-review --file SPEC.md`
+  - `node dist/cli.js run --provider chatgpt --file SPEC.md`
+- Direct programmatic thread/channel control:
+  - `node dist/cli.js create --provider gemini --ralph --prompt "..."`
+  - `node dist/cli.js create --provider claude-duet --channel-name coding-task --prompt "..."`
+  - `node dist/cli.js send --target-url URL --prompt "..."` (stops active Gemini runs before sending)
+  - `node dist/cli.js inspect --target-url URL`
+  - `node dist/cli.js stop --job-id JOB_ID` or `node dist/cli.js stop --target-url URL`

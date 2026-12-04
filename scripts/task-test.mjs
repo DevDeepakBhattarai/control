@@ -30,6 +30,11 @@ try {
     await monitor.tick();
     assert.equal(await bus.claim("browser", ["threadMessaging"], 0), undefined, "workers are not inspected before thirty minutes");
     Date.now = () => realNow() + 1800_001;
+    const nested = await jobs.create({ ...child, parentJobId: unreported.jobId, prompt: "Independent child check" });
+    await monitor.tick();
+    assert.equal(await bus.claim("browser", ["threadMessaging"], 0), undefined,
+      "a parent waiting for a child is not inspected or resumed by report recovery");
+    await jobs.complete(nested.jobId, "Outcome: passed\nChild check completed.");
     await inspect("running");
     assert.equal((await jobs.job(unreported.jobId)).state, "pending", "a running worker remains pending");
     assert.equal(await bus.claim("browser", ["threadMessaging"], 0), undefined, "running work receives no continuation");

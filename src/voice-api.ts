@@ -41,7 +41,7 @@ export function createVoiceApi(input: { token: string; registry: RalphRegistry; 
 			throw new Error("ChatGPT did not confirm the requested microphone state.");
 		}
 		if ((action === "start" || action === "unmute") && input.observeAudio) {
-			if (result.result.tabId === undefined) throw new Error("Reload Local Codex Support to enable Voice audio monitoring.");
+			if (result.result.tabId === undefined) throw new Error("Reload Control Support to enable Voice audio monitoring.");
 			await input.observeAudio(result.result.tabId, observedUrl);
 		}
 		if (discover && observedUrl !== newChatUrl && !provisional && input.registry.voiceConversationUrl() !== observedUrl) {

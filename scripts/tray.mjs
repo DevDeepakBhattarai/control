@@ -27,9 +27,9 @@ if (process.platform === "win32") {
   }
 } else if (process.platform === "darwin") {
   const runtime = path.join(root, ".data/runtime");
-  const app = path.join(runtime, "Local Codex.app");
+  const app = path.join(runtime, "Control.app");
   const contents = path.join(app, "Contents");
-  const executable = path.join(contents, "MacOS/local-codex");
+  const executable = path.join(contents, "MacOS/control");
   const resources = path.join(contents, "Resources");
   const nodeExecutable = await realpath(process.execPath);
   const cloudflaredExecutable = await realpath(execFileSync("/usr/bin/which", ["cloudflared"], { encoding: "utf8" }).trim());
@@ -44,9 +44,9 @@ if (process.platform === "win32") {
   await writeFile(path.join(contents, "Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>com.local-codex.menubar</string>
-<key>CFBundleName</key><string>Local Codex</string>
-<key>CFBundleExecutable</key><string>local-codex</string>
+<key>CFBundleIdentifier</key><string>com.control.menubar</string>
+<key>CFBundleName</key><string>Control</string>
+<key>CFBundleExecutable</key><string>control</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>12.0</string>
@@ -56,7 +56,7 @@ if (process.platform === "win32") {
   run("/usr/bin/codesign", ["--force", "--sign", "-", app]);
   if (command === "install") {
     const escapeXML = value => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&apos;");
-    const label = "com.local-codex.menubar";
+    const label = "com.control.menubar";
     const agents = path.join(os.homedir(), "Library/LaunchAgents");
     const plist = path.join(agents, `${label}.plist`);
     await mkdir(agents, { recursive: true });
@@ -73,6 +73,7 @@ if (process.platform === "win32") {
 <key>StandardErrorPath</key><string>${escapeXML(path.join(runtime, "menubar.stderr.log"))}</string>
 </dict></plist>\n`);
     const domain = `gui/${process.getuid()}`;
+    try { execFileSync("/bin/launchctl", ["bootout", `${domain}/com.local-codex.menubar`], { stdio: "ignore" }); } catch { }
     try { execFileSync("/bin/launchctl", ["bootout", `${domain}/${label}`], { stdio: "ignore" }); } catch { }
     run("/bin/launchctl", ["bootstrap", domain, plist]);
     console.log(`Installed macOS sign-in startup: ${plist}`);

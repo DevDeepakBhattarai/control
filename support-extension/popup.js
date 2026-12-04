@@ -6,6 +6,7 @@ const DEFAULT_SETTINGS = {
   errorRecovery: true,
   ralph: true,
   threadMessaging: false,
+  geminiAutoAllow: true,
 };
 const DEFAULT_RALPH_LOOP_INTERVAL_SECONDS = 3 * 60;
 document.body.dataset.view = "sidepanel";
@@ -14,7 +15,7 @@ function validateLoopbackEndpoint(value, pathname) {
   const endpoint = new URL(value);
   if (endpoint.protocol !== "http:" || endpoint.hostname !== "127.0.0.1" || endpoint.pathname !== pathname ||
       endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
-    throw new Error(`Local Codex Support endpoint must be ${pathname} on configured IPv4 loopback.`);
+    throw new Error(`Control Support endpoint must be ${pathname} on configured IPv4 loopback.`);
   }
   return endpoint;
 }
@@ -50,9 +51,9 @@ async function callServer(endpoint, init, timeoutMs = 5000) {
   const data = response.headers.get("content-type")?.startsWith("application/json")
     ? await response.json()
     : undefined;
-  if (response.status === 404) throw new Error("Local Codex is running an older build. Restart it to enable this view.");
-  if (!response.ok) throw new Error(data?.error || `Local Codex returned ${response.status}.`);
-  if (!data) throw new Error("Local Codex returned an unexpected response.");
+  if (response.status === 404) throw new Error("Control is running an older build. Restart it to enable this view.");
+  if (!response.ok) throw new Error(data?.error || `Control returned ${response.status}.`);
+  if (!data) throw new Error("Control returned an unexpected response.");
   return data;
 }
 
@@ -109,6 +110,15 @@ function canonicalProjectId(value) {
   return known ? known[1].toLowerCase() : value;
 }
 
+const CLAUDE_ORIGIN = ["https:", "", "claude.ai"].join("/");
+
+function providerLabel(value) {
+  if (typeof value !== "string") return "ChatGPT";
+  if (value.startsWith("https://gemini.google.com/")) return "Gemini";
+  if (value.startsWith(CLAUDE_ORIGIN + "/duet")) return "Claude Duet";
+  return "ChatGPT";
+}
+
 function conversationUrl(value) {
   if (typeof value !== "string") return undefined;
   let url;
@@ -117,12 +127,32 @@ function conversationUrl(value) {
   } catch {
     return undefined;
   }
-  const match = url.pathname.match(/^(?:\/g\/([A-Za-z0-9_-]+))?\/c\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\/?$/i);
-  if (url.origin !== "https://chatgpt.com" || url.username || url.password || !match) return undefined;
-  const threadId = match[2].toLowerCase();
-  return (match[1]
-    ? `https://chatgpt.com/g/${canonicalProjectId(match[1])}/c/${threadId}`
-    : `https://chatgpt.com/c/${threadId}`) + (url.searchParams.get("temporary-chat") === "true" ? "?temporary-chat=true" : "");
+  if (url.username || url.password) return undefined;
+  if (url.origin === "https://chatgpt.com") {
+    const match = url.pathname.match(/^(?:\/g\/([A-Za-z0-9_-]+))?\/c\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\/?$/i);
+    if (!match) return undefined;
+    const threadId = match[2].toLowerCase();
+    return (match[1]
+      ? `https://chatgpt.com/g/${canonicalProjectId(match[1])}/c/${threadId}`
+      : `https://chatgpt.com/c/${threadId}`) + (url.searchParams.get("temporary-chat") === "true" ? "?temporary-chat=true" : "");
+  }
+  if (url.origin === "https://gemini.google.com") {
+    const match = url.pathname.match(/^(?:\/u\/(\d+))?\/app\/([A-Za-z0-9_-]{4,128})\/?$/i);
+    if (!match) return undefined;
+    return match[1]
+      ? `https://gemini.google.com/u/${match[1]}/app/${match[2]}`
+      : `https://gemini.google.com/app/${match[2]}`;
+  }
+  if (url.origin === CLAUDE_ORIGIN) {
+    const segments = url.pathname.split("/").filter(Boolean);
+    if (segments.length === 2 && segments[0].toLowerCase() === "duet" && /^chan_[A-Za-z0-9_-]+$/i.test(segments[1])) {
+      return `${CLAUDE_ORIGIN}/duet/${segments[1]}`;
+    }
+    if (segments.length === 1 && segments[0].toLowerCase() === "duet") {
+      return `${CLAUDE_ORIGIN}/duet`;
+    }
+  }
+  return undefined;
 }
 
 async function loadCurrentThread() {
@@ -134,7 +164,7 @@ async function loadCurrentThread() {
   document.querySelector(".current-thread").hidden = !continuationEnabled || !currentConversationUrl;
   setNote(status, currentConversationUrl
     ? currentConversationUrl
-    : "Open a saved ChatGPT thread in this tab.");
+    : "Open a saved ChatGPT, Gemini, or Claude Duet thread in this tab.");
 }
 
 async function markCurrentThread() {
@@ -201,7 +231,7 @@ function renderThread(thread) {
   link.className = "thread-link";
   link.target = "_blank";
   link.rel = "noreferrer";
-  if (thread.conversationUrl.startsWith("https://chatgpt.com/")) {
+  if (conversationUrl(thread.conversationUrl)) {
     link.href = thread.conversationUrl;
     link.addEventListener("click", (event) => {
       if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
@@ -215,7 +245,7 @@ function renderThread(thread) {
   head.className = "thread-head";
   const title = Object.assign(document.createElement("span"), {
     className: "thread-id",
-    textContent: thread.title || "ChatGPT thread",
+    textContent: thread.title || `${providerLabel(thread.conversationUrl)} thread`,
   });
   if (!thread.title) title.dataset.placeholder = "true";
   head.append(title);
@@ -313,7 +343,7 @@ async function checkThreadNow(thread, button) {
 async function setThreadState(thread, button) {
   const nextState = "complete";
   if (nextState === "complete" &&
-      !globalThis.confirm(`Mark RALPH thread ${thread.threadId.slice(0, 8)} as complete? Local Codex will stop checking it.`)) return;
+      !globalThis.confirm(`Mark RALPH thread ${thread.threadId.slice(0, 8)} as complete? Control will stop checking it.`)) return;
   button.disabled = true;
   button.textContent = "Marking...";
   try {
@@ -371,12 +401,23 @@ function renderThreads() {
   element("subagentCount").textContent = String(tasks.length);
   const list = element("subagentThreadList");
   list.replaceChildren(...tasks.map(renderTask));
+  const history = loadedTasks.filter(job => job.state !== "pending" && matches(job))
+    .sort((a, b) => Date.parse(b.completedAt ?? b.cancelledAt ?? b.createdAt) -
+      Date.parse(a.completedAt ?? a.cancelledAt ?? a.createdAt))
+    .slice(0, 20);
+  element("taskHistorySection").hidden = history.length === 0;
+  element("taskHistoryCount").textContent = String(history.length);
+  element("taskHistoryList").replaceChildren(...history.map(renderTask));
 }
 
 function taskLabel(job) {
-  return job.paused ? ["Paused", "paused"] : job.preparationError ? ["Needs attention", "needs attention"]
-    : job.state === "cancelled" ? ["Cancelled", "complete"]
-    : job.state === "complete" ? ["Report available", "finished"] : ["Task in progress", "running"];
+  return job.state === "cancelled" ? ["Cancelled", "complete"]
+    : job.state === "complete" ? job.outcome === "passed" ? ["Report: passed", "finished"]
+      : job.outcome === "failed" ? ["Report: failed", "needs attention"]
+      : job.outcome === "blocked" ? ["Report: blocked", "needs attention"]
+      : ["Report received (unverified)", "finished"]
+    : job.paused ? ["Paused", "paused"] : job.preparationError ? ["Needs attention", "needs attention"]
+    : ["Task in progress", "running"];
 }
 
 function renderTask(job) {
@@ -423,6 +464,11 @@ function renderTask(job) {
     const cancel = Object.assign(document.createElement("button"), { className: "button button-outline button-sm button-danger", type: "button", textContent: "Cancel task" });
     cancel.addEventListener("click", () => void changeReview(job, "cancel", cancel));
     actions.append(pause, cancel);
+  } else {
+    const dismiss = Object.assign(document.createElement("button"), { className: "button button-outline button-sm", type: "button", textContent: "Dismiss" });
+    dismiss.title = "Hide this result from the sidebar. Its saved report is kept.";
+    dismiss.addEventListener("click", () => void changeReview(job, "dismiss", dismiss));
+    actions.append(dismiss);
   }
   if (actions.childElementCount) card.append(actions);
   item.append(card);
@@ -434,6 +480,8 @@ async function changeReview(job, action, button) {
     ? "Cancel this task and stop its automatic follow-up messages?"
     : "Inspect the automation browser first. Confirm that any worker created by this startup has stopped, then cancel the saved job?")) return;
   button.disabled = true;
+  const label = button.textContent;
+  button.textContent = action === "dismiss" ? "Dismissing..." : "Updating...";
   try {
     const endpoint = new URL(ralphThreadsEndpoint.href);
     endpoint.pathname = `/chatgpt-support/tasks/${encodeURIComponent(job.jobId)}`;
@@ -441,7 +489,7 @@ async function changeReview(job, action, button) {
     await loadThreads();
   } catch (error) {
     setNote(element("threadsStatus"), errorMessage(error, "Task action failed."), "error");
-  } finally { button.disabled = false; }
+  } finally { button.disabled = false; button.textContent = label; }
 }
 
 let loadingThreads = false;
@@ -468,7 +516,7 @@ async function loadThreads() {
     setNote(status, paused ? `ChatGPT could not load a conversation. Tasks stay queued. Automation resumes at ${new Date(automationPausedUntil).toLocaleTimeString()}.` : "");
     setConnection(paused ? "paused" : "online", paused ? "Paused" : "Connected");
   } catch (error) {
-    setNote(status, errorMessage(error, "Could not reach Local Codex."), "error");
+    setNote(status, errorMessage(error, "Could not reach Control."), "error");
     setConnection("offline", "Offline");
   } finally {
     button.disabled = false;
@@ -657,10 +705,19 @@ async function loadRalphSettings() {
     const settings = await callServer(ralphSettingsEndpoint);
     element("ralphLoopIntervalSeconds").value = String(settings.loopIntervalSeconds);
     element("ralphMinWorkedSeconds").value = String(settings.minWorkedSeconds ?? 1800);
+    if (element("geminiAccounts")) {
+      element("geminiAccounts").value = Array.isArray(settings.geminiAccounts) ? settings.geminiAccounts.join(", ") : "1, 2";
+    }
+    if (element("geminiModel")) {
+      element("geminiModel").value = settings.geminiModel || "Neon";
+    }
+    if (element("geminiThinkingLevel")) {
+      element("geminiThinkingLevel").value = settings.geminiThinkingLevel || "high";
+    }
   } catch (error) {
     element("ralphLoopIntervalSeconds").value = String(DEFAULT_RALPH_LOOP_INTERVAL_SECONDS);
     element("ralphMinWorkedSeconds").value = "1800";
-    setNote(status, errorMessage(error, "Could not load Local Codex support settings."), "error");
+    setNote(status, errorMessage(error, "Could not load Control Support settings."), "error");
   }
 }
 
@@ -754,7 +811,39 @@ for (const key of Object.keys(DEFAULT_SETTINGS)) {
   element(key).addEventListener("change", () => void saveSettings());
 }
 element("saveRalphLoopInterval").addEventListener("click", () => void saveRalphLoopInterval());
+async function saveGeminiSettings() {
+  const status = element("geminiSettingsStatus");
+  const button = element("saveGeminiSettings");
+  const rawAccounts = (element("geminiAccounts")?.value ?? "").trim();
+  const accounts = rawAccounts.split(",").map((part) => Number(part.trim())).filter((n) => Number.isInteger(n) && n >= 0 && n <= 20);
+  if (!accounts.length) {
+    setNote(status, "Enter at least one account index (e.g. 1, 2).", "error");
+    return;
+  }
+  const geminiModel = (element("geminiModel")?.value ?? "").trim() || "Neon";
+  const geminiThinkingLevel = element("geminiThinkingLevel")?.value || "high";
+  button.disabled = true;
+  button.textContent = "Saving...";
+  try {
+    const saved = await callServer(ralphSettingsEndpoint, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ geminiAccounts: accounts, geminiModel, geminiThinkingLevel }),
+    });
+    element("geminiAccounts").value = saved.geminiAccounts.join(", ");
+    element("geminiModel").value = saved.geminiModel;
+    element("geminiThinkingLevel").value = saved.geminiThinkingLevel;
+    setNote(status, `Saved: /u/${saved.geminiAccounts.join(", /u/")} (${saved.geminiModel} ? ${saved.geminiThinkingLevel}).`);
+  } catch (error) {
+    setNote(status, errorMessage(error, "Could not save Gemini settings."), "error");
+  } finally {
+    button.disabled = false;
+    button.textContent = "Save Gemini settings";
+  }
+}
+
 element("saveRalphMinWorkedSeconds").addEventListener("click", () => void saveRalphMinWorkedSeconds());
+element("saveGeminiSettings")?.addEventListener("click", () => void saveGeminiSettings());
 element("saveRalphProjects").addEventListener("click", () => void saveRalphProjects());
 element("markCurrentThread").addEventListener("click", () => void markCurrentThread());
 element("refreshThreads").addEventListener("click", () => void loadThreads());

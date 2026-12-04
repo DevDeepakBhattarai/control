@@ -1,17 +1,21 @@
 {
-    "name": "win-codex",
+    "name": "control",
     "version": "1.3.13",
-    "description": "Hardened local Streamable HTTP MCP server with terminal, file, and process tools protected by OAuth on Windows and macOS.",
+    "description": "Control: hardened local Streamable HTTP MCP server for terminal, browser/Electron automation (Control Automation), and multi-agent orchestration across ChatGPT, Gemini, and Claude Duet (Control Support).",
     "main": "dist/server.js",
     "bin": {
-        "win-codex-agent": "dist/cli.js"
+        "control-agent": "dist/cli.js"
     },
     "type": "module",
     "packageManager": "pnpm@11.8.0",
     "scripts": {
         "dev": "tsx src/server.ts",
         "agent": "node dist/cli.js",
+        "pin": "node scripts/oauth-pin.mjs",
+        "oauth-clients-test": "pnpm build && node scripts/oauth-clients-test.mjs",
         "agent-api-test": "pnpm build && node scripts/agent-api-test.mjs",
+        "multi-provider-test": "pnpm build && node scripts/multi-provider-test.mjs",
+        "thread-tool-test": "pnpm build && node scripts/thread-tool-test.mjs",
         "voice-test": "pnpm build && node scripts/voice-api-test.mjs && node scripts/voice-worker-test.mjs && node scripts/voice-audio-test.mjs && node scripts/voice-dom-test.mjs",
         "build": "tsc -p tsconfig.build.json",
         "start": "node scripts/start.mjs",
@@ -30,7 +34,7 @@
         "support-ui-test": "node scripts/support-ui-test.mjs",
         "support-action-test": "pnpm build && node scripts/support-action-test.mjs",
         "scheduled-tasks-test": "pnpm build && node scripts/scheduled-tasks-test.mjs",
-        "thread-sync-test": "pnpm build && node scripts/browser-launch-test.mjs && node scripts/thread-sync-test.mjs && node scripts/subagent-limits-test.mjs && node scripts/task-test.mjs && node scripts/task-lifecycle-test.mjs && node scripts/support-ui-test.mjs && node scripts/chatgpt-dom-test.mjs && node scripts/ralph-dom-regression-test.mjs && node scripts/browser-presence-test.mjs && node scripts/browser-error-recovery-test.mjs && node scripts/recovery-reservation-test.mjs && node scripts/support-recovery-test.mjs && node scripts/ralph-monitor-regression-test.mjs && node scripts/ralph-lifecycle-test.mjs && node scripts/scheduled-tasks-test.mjs",
+        "thread-sync-test": "pnpm build && node scripts/browser-launch-test.mjs && node scripts/thread-tool-test.mjs && node scripts/thread-sync-test.mjs && node scripts/subagent-limits-test.mjs && node scripts/task-test.mjs && node scripts/task-lifecycle-test.mjs && node scripts/support-ui-test.mjs && node scripts/chatgpt-dom-test.mjs && node scripts/ralph-dom-regression-test.mjs && node scripts/browser-presence-test.mjs && node scripts/executor-maintenance-test.mjs && node scripts/report-restart-test.mjs && node scripts/browser-error-recovery-test.mjs && node scripts/recovery-reservation-test.mjs && node scripts/support-recovery-test.mjs && node scripts/ralph-monitor-regression-test.mjs && node scripts/ralph-lifecycle-test.mjs && node scripts/scheduled-tasks-test.mjs",
         "support:prepare": "pnpm build && node scripts/prepare-support-extension.mjs",
         "thread-sync:prepare": "pnpm support:prepare",
         "electron-test": "pnpm build && node scripts/electron-test.mjs",

@@ -100,6 +100,7 @@ $tunnelProcess = $null
 $pausedPath = Join-Path $runtimeDirectory 'paused'
 $tunnelDisabledPath = Join-Path $runtimeDirectory 'tunnel-disabled'
 $paused = Test-Path -LiteralPath $pausedPath
+$consentPinPath = Join-Path $runtimeDirectory 'oauth-consent-pin.json'
 $tunnelEnabled = !(Test-Path -LiteralPath $tunnelDisabledPath)
 $tray = $null
 $trayIcon = $null
@@ -123,11 +124,18 @@ function Update-Tray {
     $resumeItem.Enabled = $script:paused
     $tunnelItem.Enabled = !$script:paused -and $TunnelProvider -eq 'cloudflare'
     $tunnelItem.Text = if ($script:tunnelEnabled) { 'Stop Cloudflare tunnel' } else { 'Start Cloudflare tunnel' }
-    $tray.Text = if ($script:paused) { 'Local Codex - paused' } elseif ($TunnelProvider -eq 'cloudflare' -and !$script:tunnelEnabled) { 'Local Codex - tunnel stopped' } else { 'Local Codex - running' }
+    $statusText = if ($script:paused) { 'Control - paused' } elseif ($TunnelProvider -eq 'cloudflare' -and !$script:tunnelEnabled) { 'Control - tunnel stopped' } else { 'Control - running' }
+    $tray.Text = $statusText
+    if ($statusItem) { $statusItem.Text = $statusText }
 }
 
 function Sync-Services {
-    if ($script:paused) { return }
+    if ($script:paused) {
+        if (Test-Path -LiteralPath $pausedPath) { return }
+        $script:paused = $false
+        Write-RuntimeLog 'Resumed by launcher.'
+    }
+    $script:tunnelEnabled = !(Test-Path -LiteralPath $tunnelDisabledPath)
     try {
         if (!$script:tailscaleConfigured) {
             $tailscaleInfo = Ensure-TailscaleFunnel -Port $connectorPort
@@ -143,7 +151,7 @@ function Sync-Services {
             $script:browserStarted = $true
         }
         $healthy = $false
-        try { $health = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 2; $healthy = $health.ok -eq $true -and $health.name -eq 'local-codex' } catch { }
+        try { $health = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 2; $healthy = $health.ok -eq $true -and $health.name -in @('control', 'local-codex') } catch { }
         if ($healthy -and (!$script:serverProcess -or $script:serverProcess.HasExited)) {
             $owners = @(Get-NetTCPConnection -State Listen -LocalPort $connectorPort -ErrorAction Stop | Select-Object -ExpandProperty OwningProcess -Unique)
             if ($health.installationId -ne $mutexId -or !$health.pid -or $health.pid -notin $owners) {
@@ -183,11 +191,12 @@ function Sync-Services {
         $script:lastServiceError = $null
         Update-Tray
     } catch {
-        $tray.Text = 'Local Codex - service error'
+        $tray.Text = 'Control - service error'
+        if ($statusItem) { $statusItem.Text = 'Control - service error' }
         if ($script:lastServiceError -ne $_.Exception.Message) {
             $script:lastServiceError = $_.Exception.Message
             Write-RuntimeLog "Startup or recovery failed: $($_.Exception.Message)"
-            $tray.ShowBalloonTip(5000, 'Local Codex', $_.Exception.Message, [System.Windows.Forms.ToolTipIcon]::Error)
+            $tray.ShowBalloonTip(5000, 'Control', $_.Exception.Message, [System.Windows.Forms.ToolTipIcon]::Error)
         }
     }
 }
@@ -196,17 +205,32 @@ function Pause-Services {
     # Persist before stopping children so neither recovery nor the next sign-in restarts them.
     New-Item -ItemType File -Path $pausedPath -Force | Out-Null
     $script:paused = $true
-    $timer.Stop()
     try { Stop-ManagedProcess 'tunnelProcess' } finally { Stop-ManagedProcess 'serverProcess' }
     Update-Tray
     Write-RuntimeLog 'Paused. Server, tunnel, and recovery checks are stopped.'
 }
 
+function Get-PendingConsentPin {
+    if (!(Test-Path -LiteralPath $consentPinPath)) { return $null }
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $pending = @((Get-Content -LiteralPath $consentPinPath -Raw | ConvertFrom-Json).pending |
+        Where-Object { $_.pin -match '^\d{6}$' -and [double]$_.expiresAt -gt $now } |
+        Sort-Object -Property { [double]$_.createdAt } -Descending)
+    if ($pending.Count -eq 0) { return $null }
+    return $pending[0]
+}
+
+function Copy-ConsentPin {
+    $entry = Get-PendingConsentPin
+    if ($entry) { [System.Windows.Forms.Clipboard]::SetText([string]$entry.pin) }
+}
+
 function Invoke-TrayAction([scriptblock]$Action) {
     try { & $Action } catch {
         Write-RuntimeLog "Tray action failed: $($_.Exception.Message)"
-        $tray.Text = 'Local Codex - action failed'
-        $tray.ShowBalloonTip(5000, 'Local Codex', $_.Exception.Message, [System.Windows.Forms.ToolTipIcon]::Error)
+        $tray.Text = 'Control - action failed'
+        if ($statusItem) { $statusItem.Text = 'Control - action failed' }
+        $tray.ShowBalloonTip(5000, 'Control', $_.Exception.Message, [System.Windows.Forms.ToolTipIcon]::Error)
     }
 }
 
@@ -217,17 +241,23 @@ try {
     $trayIcon = New-Object System.Drawing.Icon -ArgumentList (Join-Path $connectorRoot 'assets/local-codex.ico')
     $tray.Icon = $trayIcon
     $menu = New-Object System.Windows.Forms.ContextMenuStrip
+    $statusItem = $menu.Items.Add('Control')
+    $statusItem.Enabled = $false
+    [void]$menu.Items.Add('-')
+    $pinItem = $menu.Items.Add('Copy OAuth sign-in PIN')
+    [void]$menu.Items.Add('-')
     $pauseItem = $menu.Items.Add('Pause everything')
     $resumeItem = $menu.Items.Add('Resume everything')
     $tunnelItem = $menu.Items.Add('Stop Cloudflare tunnel')
     [void]$menu.Items.Add('-')
     $logsItem = $menu.Items.Add('Open logs')
-    $quitLabel = if ($TunnelProvider -eq 'cloudflare') { 'Quit Local Codex and Cloudflare' } else { 'Quit Local Codex' }
+    $quitLabel = if ($TunnelProvider -eq 'cloudflare') { 'Quit Control and Cloudflare' } else { 'Quit Control' }
     $quitItem = $menu.Items.Add($quitLabel)
     $tray.ContextMenuStrip = $menu
     $timer = New-Object System.Windows.Forms.Timer
     $timer.Interval = $RetrySeconds * 1000
     $timer.Add_Tick({ Sync-Services })
+    $pinItem.Add_Click({ Invoke-TrayAction { Copy-ConsentPin } })
     $pauseItem.Add_Click({ Invoke-TrayAction { Pause-Services } })
     $resumeItem.Add_Click({ Invoke-TrayAction {
         if (Test-Path -LiteralPath $pausedPath) { Remove-Item -LiteralPath $pausedPath -Force -ErrorAction Stop }
@@ -259,8 +289,8 @@ try {
     Write-RuntimeLog 'Tray supervisor started. Right-click the tray icon to pause or quit.'
     if (!$paused) {
         Sync-Services
-        $timer.Start()
     }
+    $timer.Start()
     [System.Windows.Forms.Application]::Run()
 } finally {
     if ($timer) { $timer.Stop(); $timer.Dispose() }

@@ -3,10 +3,10 @@ import Foundation
 
 final class TrayApp: NSObject, NSApplicationDelegate {
     private let services: TrayController
-    private let queue = DispatchQueue(label: "local-codex.services")
+    private let queue = DispatchQueue(label: "control.services")
     private var statusItem: NSStatusItem?
     private var timer: Timer?
-    private let status = NSMenuItem(title: "Local Codex", action: nil, keyEquivalent: "")
+    private let status = NSMenuItem(title: "Control", action: nil, keyEquivalent: "")
     private let pause = NSMenuItem(title: "Pause everything", action: #selector(pauseServices), keyEquivalent: "")
     private let resume = NSMenuItem(title: "Resume everything", action: #selector(resumeServices), keyEquivalent: "")
     private let tunnel = NSMenuItem(title: "Stop Cloudflare tunnel", action: #selector(toggleTunnel), keyEquivalent: "")
@@ -18,7 +18,7 @@ final class TrayApp: NSObject, NSApplicationDelegate {
         let image = Bundle.main.resourceURL.flatMap { NSImage(contentsOf: $0.appendingPathComponent("local-codex-logo.png")) }
         image?.size = NSSize(width: 18, height: 18)
         item.button?.image = image
-        item.button?.setAccessibilityLabel("Local Codex")
+        item.button?.setAccessibilityLabel("Control")
         let menu = NSMenu()
         menu.autoenablesItems = false
         status.isEnabled = false
@@ -29,7 +29,7 @@ final class TrayApp: NSObject, NSApplicationDelegate {
         let logs = NSMenuItem(title: "Open logs", action: #selector(openLogs), keyEquivalent: "")
         logs.target = self
         menu.addItem(logs)
-        let quit = NSMenuItem(title: "Quit Local Codex and Cloudflare", action: #selector(quitServices), keyEquivalent: "q")
+        let quit = NSMenuItem(title: "Quit Control and Cloudflare", action: #selector(quitServices), keyEquivalent: "q")
         quit.target = self
         menu.addItem(quit)
         item.menu = menu
@@ -40,8 +40,8 @@ final class TrayApp: NSObject, NSApplicationDelegate {
     }
 
     private func update(_ state: TrayState) {
-        let text = state.error.map { "Local Codex - \($0)" }
-            ?? (state.paused ? "Local Codex - paused" : state.tunnelEnabled ? "Local Codex - running" : "Local Codex - tunnel stopped")
+        let text = state.error.map { "Control - \($0)" }
+            ?? (state.paused ? "Control - paused" : state.tunnelEnabled ? "Control - running" : "Control - tunnel stopped")
         status.title = text
         statusItem?.button?.toolTip = text
         statusItem?.button?.appearsDisabled = state.paused
@@ -97,6 +97,6 @@ do {
     app.delegate = delegate
     withExtendedLifetime(delegate) { app.run() }
 } catch {
-    fputs("Local Codex: \(error.localizedDescription)\n", stderr)
+    fputs("Control: \(error.localizedDescription)\n", stderr)
     exit(1)
 }

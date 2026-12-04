@@ -5,17 +5,16 @@ import { copyFile, mkdir, readFile, realpath, rename, writeFile } from "node:fs/
 import path from "node:path";
 
 import { z } from "zod";
+import { geminiAccountIndexSchema, geminiThinkingLevelSchema, providerSchema, type AgentProvider, type GeminiThinkingLevel } from "./providers.js";
 
 const MAX_JOBS = 2_000;
 const RETAINED_COMPLETED_JOBS = 1_000;
-export const MAX_ACTIVE_SUBAGENTS_PER_PARENT = 2;
+export const MAX_DELEGATION_DEPTH = 3;
 const INTERRUPTED_STARTUP_ERROR = "Task startup was interrupted by a service restart. Inspect the browser, stop any running worker, then cancel this job if it is abandoned.";
 
 export class SubagentAdmissionError extends Error {
-  constructor(readonly reason: "capacity" | "nested", readonly activeJobIds: string[] = []) {
-    super(reason === "nested"
-      ? "Only root conversations can delegate. Execute the assignment and publish its report."
-      : `This parent already has two active assignments: ${activeJobIds.join(", ")}. Wait for a report before another assignment.`);
+  constructor(readonly reason: "depth") {
+    super("Delegation depth limit reached. Complete the assigned work without creating another worker.");
   }
 }
 
@@ -32,11 +31,20 @@ const subagentJobSchema = z.object({
   specPath: z.string().optional(),
   state: z.enum(["pending", "complete", "cancelled"]),
   cancelledAt: z.string().optional(),
+  dismissedAt: z.string().optional(),
   paused: z.boolean().optional(),
+  stopping: z.boolean().optional(),
   createdAt: z.string(),
   completedAt: z.string().optional(),
+  outcome: z.enum(["passed", "failed", "blocked"]).optional(),
   preparationError: z.string().optional(),
   deliveryUncertain: z.boolean().optional(),
+  provider: providerSchema.optional(),
+  channelName: z.string().min(1).max(120).optional(),
+  requestedTargetUrl: z.string().url().optional(),
+  geminiAccount: geminiAccountIndexSchema.optional(),
+  geminiModel: z.string().min(1).max(60).optional(),
+  geminiThinkingLevel: geminiThinkingLevelSchema.optional(),
 });
 
 const subagentStoreSchema = z.object({
@@ -124,34 +132,57 @@ export class SubagentJobRegistry {
     return registry;
   }
 
-  async create(parent: { threadId: string; conversationUrl?: string; requestId?: string; promptHash?: string; prompt?: string }) {
+  async create(parent: { threadId: string; conversationUrl?: string; parentJobId?: string; requestId?: string; promptHash?: string; prompt?: string; provider?: AgentProvider; channelName?: string; requestedTargetUrl?: string; geminiAccount?: number; geminiModel?: string; geminiThinkingLevel?: GeminiThinkingLevel }) {
     return await this.update(async (state) => {
+      const parentJob = parent.parentJobId ? state.jobs.find(job => job.jobId === parent.parentJobId) : undefined;
+      if (parent.parentJobId && (!parentJob || !parentJob.childThreadId)) {
+        throw new Error("The specified parent task has no known worker conversation.");
+      }
+      const parentThreadId = parentJob?.childThreadId ?? parent.threadId;
+      const parentConversationUrl = parentJob?.childConversationUrl ?? parent.conversationUrl;
       const previous = parent.requestId && state.jobs.find((job) =>
-        job.parentThreadId === parent.threadId && job.requestId === parent.requestId);
+        job.parentThreadId === parentThreadId && job.requestId === parent.requestId);
       if (previous) {
         if (previous.promptHash !== parent.promptHash) throw new Error("requestId already belongs to a different prompt.");
         return { ...previous, reused: true };
       }
-      if (state.jobs.some((job) => job.childThreadId === parent.threadId)) {
-        throw new SubagentAdmissionError("nested");
+      if (parentJob && parentJob.state !== "pending") {
+        throw new Error("The specified parent task is no longer active.");
       }
-      const active = state.jobs.filter((job) => job.parentThreadId === parent.threadId &&
-        job.state === "pending");
-      if (active.length >= MAX_ACTIVE_SUBAGENTS_PER_PARENT) {
-        throw new SubagentAdmissionError("capacity", active.map((job) => job.jobId));
+      let depth = 0;
+      let ancestor = parentThreadId;
+      const visited = new Set<string>();
+      while (true) {
+        if (visited.has(ancestor)) throw new Error("Cyclic thread ancestry in task registry.");
+        visited.add(ancestor);
+        const ancestorJob = state.jobs.find(job => job.childThreadId === ancestor);
+        if (!ancestorJob) break;
+        if (ancestorJob.state !== "pending") {
+          throw new Error("Cannot delegate from a completed or cancelled ancestor task.");
+        }
+        if (ancestorJob.stopping) throw new Error("Cannot delegate from a stopping task.");
+        depth++;
+        ancestor = ancestorJob.parentThreadId;
       }
+      if (depth >= MAX_DELEGATION_DEPTH) throw new SubagentAdmissionError("depth");
       if (state.jobs.length >= MAX_JOBS) throw new Error("Task job limit reached.");
       const jobId = randomUUID();
       const job: SubagentJob = {
         jobId,
-        parentThreadId: parent.threadId,
-        parentConversationUrl: parent.conversationUrl,
+        parentThreadId,
+        parentConversationUrl,
         requestId: parent.requestId,
         promptHash: parent.promptHash,
         resultPath: path.join(this.resultDirectory, `${jobId}.md`),
         specPath: parent.prompt ? path.join(this.resultDirectory, `${jobId}.spec.md`) : undefined,
         state: "pending",
         createdAt: new Date().toISOString(),
+        ...(parent.provider ? { provider: parent.provider } : {}),
+        ...(parent.channelName ? { channelName: parent.channelName } : {}),
+        ...(parent.requestedTargetUrl ? { requestedTargetUrl: parent.requestedTargetUrl } : {}),
+        ...(parent.geminiAccount !== undefined ? { geminiAccount: parent.geminiAccount } : {}),
+        ...(parent.geminiModel ? { geminiModel: parent.geminiModel } : {}),
+        ...(parent.geminiThinkingLevel ? { geminiThinkingLevel: parent.geminiThinkingLevel } : {}),
       };
       if (job.specPath) await writeFile(job.specPath, `${parent.prompt?.trim()}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
       state.jobs.push(job);
@@ -176,9 +207,38 @@ export class SubagentJobRegistry {
       const job = state.jobs.find((entry) => entry.jobId === jobId);
       if (!job) throw new Error("Task job not found.");
       if (job.state === "pending") {
+        if (job.childThreadId && state.jobs.some(child =>
+          child.parentThreadId === job.childThreadId && child.state === "pending")) {
+          throw new Error("Finish or cancel active child tasks before cancelling their parent.");
+        }
         job.state = "cancelled";
         job.cancelledAt = new Date().toISOString();
       }
+      return { ...job };
+    });
+  }
+
+  async requestStop(jobId: string) {
+    return this.update(state => {
+      const job = state.jobs.find(entry => entry.jobId === jobId);
+      if (!job) throw new Error("Task not found.");
+      if (job.state === "pending") {
+        if (job.childThreadId && state.jobs.some(child =>
+          child.parentThreadId === job.childThreadId && child.state === "pending")) {
+          throw new Error("Finish or cancel active child tasks before stopping their parent.");
+        }
+        job.stopping = true;
+      }
+      return { ...job };
+    });
+  }
+
+  async dismiss(jobId: string) {
+    return this.update(state => {
+      const job = state.jobs.find(entry => entry.jobId === jobId);
+      if (!job) throw new Error("Task not found.");
+      if (job.state === "pending") throw new Error("Cancel or finish the task before dismissing its result.");
+      job.dismissedAt ??= new Date().toISOString();
       return { ...job };
     });
   }
@@ -193,11 +253,11 @@ export class SubagentJobRegistry {
   }
 
   isPausedNow(threadId: string) {
-    return this.state.jobs.some(job => job.childThreadId === threadId && (job.state !== "pending" || job.paused));
+    return this.state.jobs.some(job => job.childThreadId === threadId && (job.state !== "pending" || job.paused || job.stopping));
   }
 
   isTaskPausedNow(jobId: string) {
-    return this.state.jobs.some(job => job.jobId === jobId && job.paused === true);
+    return this.state.jobs.some(job => job.jobId === jobId && (job.state !== "pending" || job.paused || job.stopping));
   }
 
   async isWorker(threadId: string) {
@@ -217,7 +277,7 @@ export class SubagentJobRegistry {
 
   blocksContinuationNow(threadId: string) {
     return this.state.jobs.some((job) =>
-      (job.childThreadId === threadId && (job.state !== "pending" || job.paused)) ||
+      (job.childThreadId === threadId && (job.state !== "pending" || job.paused || job.stopping)) ||
       (job.parentThreadId === threadId && job.state === "pending"));
   }
 
@@ -227,8 +287,13 @@ export class SubagentJobRegistry {
       const current = this.state.jobs.find((entry) => entry.jobId === jobId);
       if (!current) throw new Error("Task job not found.");
       if (current.paused) throw new Error("This task is paused. Resume it before collecting its report.");
+      if (current.stopping) throw new Error("Resolve the pending stop before collecting this report.");
       if (current.state === "cancelled") throw new Error("This task was cancelled. End this assignment.");
       if (current.state === "complete") return { job: { ...current }, newlyCompleted: false };
+      if (current.childThreadId && this.state.jobs.some(job =>
+        job.parentThreadId === current.childThreadId && job.state === "pending")) {
+        throw new Error("Finish or cancel active child tasks before publishing the parent report.");
+      }
 
       const temporaryResultPath = `${current.resultPath}.${randomUUID()}.tmp`;
       await writeFile(temporaryResultPath, `${result.trim()}\n`, { encoding: "utf8", mode: 0o600 });
@@ -238,6 +303,8 @@ export class SubagentJobRegistry {
       const target = next.jobs.find((entry) => entry.jobId === jobId);
       if (!target) throw new Error("Task job not found.");
       target.state = "complete";
+      const outcome = /^Outcome:[ \t]*(passed|failed|blocked)[ \t]*(?:\r?\n|$)/i.exec(result.trimStart())?.[1].toLowerCase();
+      target.outcome = outcome === "passed" || outcome === "failed" || outcome === "blocked" ? outcome : undefined;
       target.completedAt = new Date().toISOString();
       target.preparationError = undefined;
       target.deliveryUncertain = undefined;
@@ -269,7 +336,10 @@ export class SubagentJobRegistry {
 
   async collectReport(jobId: string) {
     const job = await this.job(jobId);
-    if (!job || job.state !== "pending" || job.paused) return;
+    if (!job || job.state !== "pending" || job.paused || job.stopping) return;
+    // A report can arrive before its children finish, including while the service is offline.
+    if (job.childThreadId && this.state.jobs.some(child =>
+      child.parentThreadId === job.childThreadId && child.state === "pending")) return;
     let result: string;
     try {
       result = await readFile(job.resultPath, "utf8");

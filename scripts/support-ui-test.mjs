@@ -30,6 +30,7 @@ try {
   let scheduleRequests = 0;
   let scheduleUpdates = 0;
   let rejectScheduleEdits = false;
+  let rejectDismissal = false;
   const installExtensionFixture = () => {
     globalThis.closedViews = 0;
     globalThis.openedChats = [];
@@ -47,7 +48,7 @@ try {
   const serveSidebar = async route => {
     const pathname = new URL(route.request().url()).pathname;
     let data;
-    if (pathname === "/chatgpt-support/ralph/threads") data = { threads: [parent, active, legacyActive, ...complete], tasks, continuationEnabled: true, automationPausedUntil };
+    if (pathname === "/chatgpt-support/ralph/threads") data = { threads: [parent, active, legacyActive, ...complete], tasks: tasks.filter(task => !task.dismissedAt), continuationEnabled: true, automationPausedUntil };
     else if (pathname === "/chatgpt-support/ralph/register") {
       const input = route.request().postDataJSON();
       const thread = [parent, active, legacyActive].find(thread => thread.conversationUrl === input.conversationUrl);
@@ -79,10 +80,13 @@ try {
       data = { task: schedules[0] };
     } else if (pathname.startsWith("/chatgpt-support/schedules/") && route.request().method() === "DELETE") {
       schedules = []; data = { status: "removed" };
-    } else if (pathname === `/chatgpt-support/tasks/${reviewId}` || pathname === `/chatgpt-support/tasks/${startup.jobId}`) {
+    } else if (pathname.startsWith("/chatgpt-support/tasks/")) {
       const target = tasks.find(job => pathname.endsWith(job.jobId));
       const action = route.request().postDataJSON().action;
-      if (action === "pause" || action === "resume") target.paused = action === "pause";
+      if (action === "dismiss") {
+        if (rejectDismissal) { await route.fulfill({ status: 409, json: { error: "Could not save task dismissal." } }); return; }
+        target.dismissedAt = new Date().toISOString();
+      } else if (action === "pause" || action === "resume") target.paused = action === "pause";
       else {
         assert.equal(action, "cancel");
         cancelled = true;
@@ -151,6 +155,48 @@ try {
   await page.getByRole("button", { name: "Cancel task", exact: true }).click();
   await page.locator("#subagentThreadsSection").waitFor({ state: "hidden" });
   assert.equal(cancelled, true);
+  const failedTask = { ...task, jobId: "66666666-6666-4666-8666-666666666666",
+    title: "Review found regression", state: "complete", outcome: "failed",
+    completedAt: new Date().toISOString() };
+  tasks.push(failedTask);
+  await page.locator("#refreshThreads").click();
+  await page.locator("#taskHistorySection").waitFor({ state: "visible" });
+  assert.equal(await page.locator("#taskHistoryList .task-card").filter({ hasText: "Review found regression" }).count(), 1,
+    "completed failures remain findable in recent task history");
+  await page.locator("#taskHistorySection summary").click();
+  const historicalCard = page.locator("#taskHistoryList .task-card").filter({ hasText: "Review found regression" });
+  assert.match(await historicalCard.textContent(), /Report: failed/);
+  await historicalCard.locator(".task-preview").click();
+  assert.deepEqual(await page.evaluate(() => globalThis.activatedChats), [9, 9], "recent task results open the conversation directly");
+  const orphaned = { ...startup, jobId: "77777777-7777-4777-8777-777777777777",
+    title: "Worker startup without a chat", state: "cancelled", paused: true, parentConversationUrl: undefined,
+    preparationError: "Chrome is running, but Local Codex Support did not connect as a threadMessaging executor. Reload the support extension and enable the automation executor." };
+  tasks.push(orphaned);
+  await page.locator("#refreshThreads").click();
+  const orphanedCard = page.locator("#taskHistoryList .task-card").filter({ hasText: orphaned.title });
+  assert.equal(await orphanedCard.locator(".pill").textContent(), "Cancelled",
+    "terminal task status takes priority over stale errors and pause flags");
+  assert.equal(await orphanedCard.getByRole("link").count(), 0);
+  await page.setViewportSize({ width: 360, height: 700 });
+  await orphanedCard.scrollIntoViewIfNeeded();
+  assert.equal(await orphanedCard.getByRole("button", { name: "Dismiss", exact: true }).isVisible(), true,
+    "a failed startup with no parent or worker chat still has an action");
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "actions fit a narrow sidebar");
+  await mkdir(".data/runtime", { recursive: true });
+  await page.screenshot({ path: ".data/runtime/task-history-actions.png" });
+  rejectDismissal = true;
+  await orphanedCard.getByRole("button", { name: "Dismiss", exact: true }).click();
+  await page.locator("#threadsStatus").getByText("Could not save task dismissal.", { exact: true }).waitFor();
+  assert.equal(await orphanedCard.isVisible(), true, "a failed request leaves the task available");
+  await orphanedCard.getByRole("button", { name: "Dismiss", exact: true }).waitFor();
+  rejectDismissal = false;
+  await orphanedCard.getByRole("button", { name: "Dismiss", exact: true }).focus();
+  await page.keyboard.press("Enter");
+  await orphanedCard.waitFor({ state: "detached" });
+  await page.reload();
+  await page.locator("#connectionLabel").getByText("Connected", { exact: true }).waitFor();
+  assert.equal(await orphanedCard.count(), 0, "dismissed results stay hidden after reopening the sidebar");
+  await page.setViewportSize({ width: 380, height: 700 });
   tasks.push(startup);
   await page.locator("#refreshThreads").click();
   const startupCard = page.locator("#subagentThreadList .task-card").filter({ hasText: "Worker startup" });
@@ -158,7 +204,8 @@ try {
   assert.match(await startupCard.textContent(), /No task conversation yet/);
   assert.match(await startupCard.textContent(), /dedicated Voice conversation/);
   await startupCard.getByRole("link", { name: "Open parent chat" }).click();
-  assert.deepEqual(await page.evaluate(() => globalThis.openedChats), [task.childConversationUrl, startup.parentConversationUrl]);
+  assert.deepEqual(await page.evaluate(() => globalThis.openedChats), [startup.parentConversationUrl],
+    "the reloaded sidebar opens the parent chat without relying on pre-reload navigation state");
   await startupCard.getByRole("button", { name: "Pause task" }).click();
   await startupCard.getByRole("button", { name: "Resume task" }).waitFor();
   assert.equal(await page.locator("#panel-threads").isVisible(), true, "task actions keep the thread list visible");
