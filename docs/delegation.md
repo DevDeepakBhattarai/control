@@ -21,13 +21,13 @@ A task report begins with one of Outcome: passed, Outcome: failed, or Outcome: b
 
 ## Blocking CLI for local coding agents
 
-Write a bounded assignment specification with workspace, immutable revision when relevant, permitted changes, tests or URLs, and a required report. Run:
+`control-agent` is this package's CLI; `node dist/cli.js` in this folder is the same command. Write a bounded assignment specification with workspace, immutable revision when relevant, permitted changes, tests or URLs, and a required report. Run:
 
-    node D:/Coding/Experiments/control/dist/cli.js run --file ABSOLUTE_SPEC_PATH
+    control-agent run --request-id UNIQUE_ID --file ABSOLUTE_SPEC_PATH
 
 A worker can delegate one of its own independent assignments:
 
-    node D:/Coding/Experiments/control/dist/cli.js run --file CHILD_SPEC_PATH --parent-job-id ASSIGNED_JOB_UUID
+    control-agent run --request-id UNIQUE_ID --file CHILD_SPEC_PATH --parent-job-id ASSIGNED_JOB_UUID
 
 Keep the caller active while the CLI holds the request. The CLI prints job and request IDs. A disconnected caller recovers the same assignment with wait JOB_ID, or with the original request ID when the job ID was not received. Never retry an uncertain dispatch with a new ID. Reports are written to the supplied temporary filename and renamed to the final report path. A blocked or failed outcome makes the CLI exit nonzero; older reports without an explicit outcome are still readable for compatibility.
 

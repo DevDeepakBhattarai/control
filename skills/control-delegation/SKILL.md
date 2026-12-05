@@ -47,6 +47,10 @@ Keep one writer per Git checkout. A reviewer reads and reports; it never edits t
 - Job state `complete` only means a report arrived. Read the evidence before you rely on it, and re-run anything that matters.
 - `wait` returning pending is normal. Wait again or do other work; it is not a failure.
 
+## Conversations RALPH watches
+
+Control's RALPH loop watches conversations you `create`; delegated jobs finish through their report instead. RALPH reads each reply's `RALPH_STATUS` line, sends `Continue` when work remains, and settles the conversation when it is finished, blocked, or no longer making progress: it will not load, Continue changes nothing, or the agent repeats itself. Do not poll a conversation RALPH watches. To resume a settled one, `message` it; new activity makes RALPH watch it again.
+
 ## Gemini accounts
 
 New Gemini conversations rotate across the user's Google accounts (`gemini.google.com/u/<n>/app`) and start in the configured model and thinking level, Neon on high by default. Each conversation stays on its account. Do not move context between accounts; put everything a worker needs in its specification. Pass `geminiAccount` only when the user names an account.
