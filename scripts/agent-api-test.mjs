@@ -70,6 +70,9 @@ try {
 	assert.ok(send.message.includes(jobId));
 	assert.match(send.message, /rename that file/);
 	assert.doesNotMatch(send.message, /task_done|start_task|sync_current_thread/);
+	assert.equal(send.connectorName, "Codex", "a ChatGPT worker chat gets the local connector attached, or it has no terminal");
+	assert.doesNotMatch(send.message, /connector for all local work|"Codex" connector/, "the attached connector is not repeated as prompt text");
+	assert.match(send.message, /RALPH_STATUS: COMPLETE/, "workers receive the turn status protocol");
 	assert.equal(await commands.claim("other", ["threadMessaging"], 0), undefined, "duplicate requests dispatch one worker");
 	sent(send);
 	const job = await jobs.job(jobId);

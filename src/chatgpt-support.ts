@@ -6,6 +6,7 @@ import type { Request, RequestHandler, Response } from "express";
 import type { McpServer, CallToolResult } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { SubagentJobRegistry } from "./subagent-jobs.js";
+import { CONTINUE_MESSAGE, TURN_STATUS_PROTOCOL, formatTranscript, parseTurnStatus, type TranscriptEntry } from "./turn-status.js";
 import {
   canonicalProjectId,
   defaultChannelNameForJob,
@@ -40,9 +41,23 @@ const DEFAULT_RALPH_CHECK_INTERVAL_MS = 3 * 60 * 1000;
 const MIN_RALPH_INTERVAL_SECONDS = 2 * 60;
 const MAX_RALPH_INTERVAL_SECONDS = 24 * 60 * 60;
 const RALPH_SCHEDULER_TICK_MS = 1_000;
+const DEFAULT_FALLBACK_IDLE_SECONDS = 10 * 60;
 const FAILURE_RETRY_MS = 2 * 60 * 1000;
 // A conversation the signed-in ChatGPT account cannot open stays unreachable until the user changes accounts.
 const INACCESSIBLE_RETRY_MS = 6 * 60 * 60 * 1000;
+// Automatic settling. RALPH stops watching a chat, with a reason the sidebar shows, when watching it
+// any longer would only reopen the same tab: the chat cannot be read, Continue no longer changes it,
+// or the agent has been continued many times without a word from the user. New activity in the chat
+// (the user writes in it, or reopens it from the sidebar) makes it active again.
+const RALPH_MISS_BACKOFF_CAP_MS = 60 * 60 * 1000;
+const RALPH_SETTLE_AFTER_MISSES = 6;
+const RALPH_SETTLE_AFTER_MISSING_MS = 60 * 60 * 1000;
+const RALPH_SETTLE_AFTER_INACCESSIBLE = 2;
+const RALPH_SETTLE_AFTER_UNCHANGED = 3;
+const RALPH_MAX_AUTO_CONTINUES = 40;
+const RALPH_SETTLE_AFTER_REPEATED_REPLIES = 2;
+const RALPH_RUNNING_BACKOFF_CAP_MS = 30 * 60 * 1000;
+const RALPH_SETTLE_AFTER_RUNNING_MS = 6 * 60 * 60 * 1000;
 const COMMAND_TIMEOUT_MS = 20 * 60 * 1000;
 const INSPECT_CLAIM_LEASE_MS = 5 * 60 * 1000;
 const CLAIM_WAIT_MS = 20_000;
@@ -112,6 +127,8 @@ export const threadInspectionSchema = z.discriminatedUnion("status", [
       id: z.string().nullable().optional(),
       text: z.string(),
     }),
+    // Every visible message in order. The fallback judge reads it when a turn carries no status line.
+    transcript: z.array(z.object({ role: z.enum(["user", "assistant"]), text: z.string() })).max(2_000).optional(),
   }),
 ]);
 export type ThreadInspection = z.infer<typeof threadInspectionSchema>;
@@ -519,7 +536,18 @@ export class SupportCommandBus {
         return;
       }
 
-      this.queued.push(pending);
+      // The browser runs one command at a time. A message or task send must not wait behind scheduled
+      // RALPH inspections and thread preparations. It goes right after the last queued interactive command
+      // (a send, stop, or close), so order among those is kept and only background work is skipped.
+      if (fullCommand.kind === "send_message" && fullCommand.feature === "threadMessaging") {
+        const isBackground = ({ command }: PendingCommand) => command.kind === "prepare_thread" ||
+          (command.kind === "inspect_thread" && command.feature === "ralph");
+        let insertAt = this.queued.length;
+        while (insertAt > 0 && isBackground(this.queued[insertAt - 1]!)) insertAt -= 1;
+        this.queued.splice(insertAt, 0, pending);
+      } else {
+        this.queued.push(pending);
+      }
       this.scheduleInspectionFallback(pending);
     });
   }
@@ -847,6 +875,10 @@ export class SupportCommandBus {
 
 const ralphThreadSchema = z.object({
   conversationUrl: z.string().url(),
+  // The URL that opens this conversation in the automation browser, when it differs from conversationUrl.
+  // Google account numbers (/u/<n>) are per browser, so a Gemini chat observed in another browser can live
+  // under a different number in the executor. Registrations never overwrite this field.
+  executorUrl: z.string().url().optional(),
   threadId: z.string(),
   provider: providerSchema.optional(),
   title: z.string().optional(),
@@ -877,7 +909,68 @@ const ralphThreadSchema = z.object({
   checkpointFingerprint: z.string().optional(),
   checkpointWakeAt: z.number().optional(),
   resumedFingerprint: z.string().optional(),
+  // Why RALPH stopped watching. "manual" is the user's own Mark complete.
+  settledKind: z.enum(["finished", "blocked", "stalled", "unreachable", "manual"]).optional(),
+  settledReason: z.string().max(500).optional(),
+  // Consecutive checks that could not read the chat, or found it unchanged after Continue.
+  misses: z.number().int().nonnegative().optional(),
+  missingSince: z.string().optional(),
+  // "unreadable" misses end when a check can read the chat; the others need real progress.
+  missCause: z.enum(["unreadable", "failed", "unchanged"]).optional(),
+  // When the inspected page started showing a reply in progress.
+  generatingSince: z.string().optional(),
+  // Continue messages sent since the user last wrote in the chat.
+  autoContinues: z.number().int().nonnegative().optional(),
+  continuedFromReply: z.string().optional(),
+  repeatedReplies: z.number().int().nonnegative().optional(),
 });
+type RalphThread = z.infer<typeof ralphThreadSchema>;
+export type RalphSettleKind = NonNullable<RalphThread["settledKind"]>;
+
+function resetSettleTracking(thread: RalphThread) {
+  thread.settledKind = undefined;
+  thread.settledReason = undefined;
+  thread.misses = undefined;
+  thread.missingSince = undefined;
+  thread.missCause = undefined;
+  thread.generatingSince = undefined;
+  thread.autoContinues = undefined;
+  thread.continuedFromReply = undefined;
+  thread.repeatedReplies = undefined;
+}
+
+function settleThread(thread: RalphThread, kind?: RalphSettleKind, reason?: string) {
+  const now = new Date().toISOString();
+  thread.state = "complete";
+  thread.lastCheckedAt = now;
+  thread.attentionAt = now;
+  thread.activity = "idle";
+  thread.settledAt = now;
+  thread.lastError = undefined;
+  thread.settledKind = kind;
+  thread.settledReason = reason?.slice(0, 500);
+  thread.misses = undefined;
+  thread.missingSince = undefined;
+  thread.missCause = undefined;
+  thread.generatingSince = undefined;
+  if (kind && kind !== "manual") {
+    console.warn(`[ralph] settled thread=${JSON.stringify(thread.conversationUrl)} kind=${kind}: ${reason ?? ""}`);
+  }
+}
+
+function formatDuration(ms: number) {
+  const minutes = Math.max(1, Math.round(ms / 60_000));
+  if (minutes < 90) return `${minutes} minute${minutes === 1 ? "" : "s"}`;
+  const hours = Math.round(minutes / 60);
+  return `${hours} hour${hours === 1 ? "" : "s"}`;
+}
+
+/** True for the messages RALPH itself sends, so a human reply can be told apart from automation. */
+export function isRalphMessage(text: string | undefined) {
+  const value = (text ?? "").trim();
+  return /^Continue\.(?:\s|$)/.test(value) && /RALPH_STATUS/.test(value) ||
+    value.startsWith("Resume the saved engineering checkpoint.");
+}
 const ralphStoreV1Schema = z.object({
   version: z.literal(1),
   threads: z.array(ralphThreadSchema).max(MAX_RALPH_THREADS),
@@ -893,6 +986,8 @@ const ralphStoreSchema = z.object({
   threads: z.array(ralphThreadSchema).max(MAX_RALPH_THREADS),
   loopIntervalMs: z.number().int().positive().max(MAX_RALPH_INTERVAL_SECONDS * 1000).default(DEFAULT_RALPH_CHECK_INTERVAL_MS),
   minWorkedSeconds: z.number().int().min(0).max(86_400).default(30 * 60),
+  // How long a finished turn without a RALPH_STATUS line stays idle before the fallback judge reads it.
+  fallbackIdleSeconds: z.number().int().min(0).max(86_400).default(DEFAULT_FALLBACK_IDLE_SECONDS),
   subagentProjectUrl: z.string().url().optional(),
   automationPausedUntil: z.number().int().nonnegative().optional(),
   voiceConversationUrl: z.string().url().optional(),
@@ -939,6 +1034,7 @@ export class RalphRegistry {
       threads: [],
       loopIntervalMs: DEFAULT_RALPH_CHECK_INTERVAL_MS,
       minWorkedSeconds: 30 * 60,
+      fallbackIdleSeconds: DEFAULT_FALLBACK_IDLE_SECONDS,
     };
     let migrated = false;
     try {
@@ -1082,12 +1178,20 @@ export class RalphRegistry {
     });
   }
 
+  async setExecutorUrl(threadId: string, executorUrl: string) {
+    await this.update((state) => {
+      const thread = state.threads.find(entry => entry.threadId === threadId);
+      if (thread) thread.executorUrl = executorUrl;
+    });
+  }
+
   async settings() {
     await this.queue;
     const geminiAccounts = this.state.geminiAccounts?.length ? [...this.state.geminiAccounts] : defaultGeminiAccounts();
     return {
       loopIntervalSeconds: this.state.loopIntervalMs / 1000,
       minWorkedSeconds: this.state.minWorkedSeconds,
+      fallbackIdleSeconds: this.state.fallbackIdleSeconds,
       subagentProjectUrl: this.state.subagentProjectUrl,
       geminiAccounts,
       geminiModel: this.state.geminiModel ?? DEFAULT_GEMINI_MODEL,
@@ -1147,6 +1251,14 @@ export class RalphRegistry {
         if (thread.state === "active") thread.nextCheckAt = nextCheckAt;
       }
       return { loopIntervalSeconds };
+    });
+  }
+
+  async setFallbackIdleSeconds(value: number) {
+    const fallbackIdleSeconds = ralphStoreSchema.shape.fallbackIdleSeconds.parse(value);
+    return this.update((state) => {
+      state.fallbackIdleSeconds = fallbackIdleSeconds;
+      return { fallbackIdleSeconds };
     });
   }
 
@@ -1230,6 +1342,7 @@ export class RalphRegistry {
           if (options.activity !== "running") {
             existing.attentionAt = existing.activity ? now : existing.lastCheckedAt ?? existing.registeredAt;
           } else {
+            if (existing.state === "complete") resetSettleTracking(existing);
             existing.state = "active";
             existing.settledAt = undefined;
             existing.nextCheckAt = Date.now() + state.loopIntervalMs;
@@ -1239,6 +1352,7 @@ export class RalphRegistry {
         }
         if (options.reactivate || explicitlyMarked) existing.settledAt = undefined;
         if ((explicitlyMarked || options.agentCreated || options.reactivate) && existing.state === "complete") {
+          resetSettleTracking(existing);
           existing.state = "active";
           existing.lastError = undefined;
           existing.nextCheckAt = Date.now() + state.loopIntervalMs;
@@ -1323,40 +1437,168 @@ export class RalphRegistry {
     });
   }
 
-  async recordRunning(threadId: string) {
-    await this.update((state) => {
+  /**
+   * Records that the chat is busy. `observed` means the inspected page itself showed a reply in progress;
+   * without it, RALPH is only holding off (a message cooldown or a delegated task).
+   */
+  async recordRunning(threadId: string, options: { observed?: boolean } = {}) {
+    return this.update((state) => {
       const thread = state.threads.find((entry) => entry.threadId === threadId && entry.state === "active");
-      if (!thread) return;
-      thread.lastCheckedAt = new Date().toISOString();
+      if (!thread) return "missing" as const;
+      const now = Date.now();
+      thread.lastCheckedAt = new Date(now).toISOString();
       if (thread.activity !== "running") thread.activityAt = thread.lastCheckedAt;
       thread.activity = "running";
       thread.settledAt = undefined;
       thread.lastError = undefined;
-      thread.nextCheckAt = Date.now() + state.loopIntervalMs;
+      thread.misses = undefined;
+      thread.missingSince = undefined;
+      thread.missCause = undefined;
+      let delay = state.loopIntervalMs;
+      if (options.observed) {
+        thread.generatingSince ??= thread.lastCheckedAt;
+        const runningFor = now - Date.parse(thread.generatingSince);
+        if (runningFor >= RALPH_SETTLE_AFTER_RUNNING_MS) {
+          settleThread(thread, "stalled", `The chat still showed a reply in progress after ${formatDuration(runningFor)}, so it is probably stuck. Reopen it to watch it again.`);
+          return "settled" as const;
+        }
+        // A long reply is checked less and less often instead of reopening the tab every few minutes.
+        delay = Math.min(Math.max(state.loopIntervalMs, Math.round(runningFor / 4)), Math.max(state.loopIntervalMs, RALPH_RUNNING_BACKOFF_CAP_MS));
+      }
+      thread.nextCheckAt = now + delay;
+      return "running" as const;
+    });
+  }
+
+  /**
+   * Records a check that could read the chat. It ends a run of "could not read" misses; misses where
+   * RALPH read the chat and still got nowhere are kept until the chat makes progress.
+   */
+  async recordReachable(threadId: string, options: { generating: boolean }) {
+    await this.update((state) => {
+      const thread = state.threads.find((entry) => entry.threadId === threadId && entry.state === "active");
+      if (!thread) return;
+      if (thread.missCause === "unreadable") {
+        thread.misses = undefined;
+        thread.missingSince = undefined;
+        thread.missCause = undefined;
+        thread.lastError = undefined;
+      }
+      if (!options.generating) thread.generatingSince = undefined;
     });
   }
 
   async recordLoading(threadId: string) {
-    await this.reschedule(threadId);
+    return this.recordMiss(threadId, {
+      kind: "unreachable",
+      cause: "unreadable",
+      baseDelayMs: (state) => state.loopIntervalMs,
+      settleAfter: RALPH_SETTLE_AFTER_MISSES,
+      describe: "the chat did not finish loading",
+    });
   }
 
-  async recordFailure(threadId: string, error: string) {
-    await this.update((state) => {
-      const thread = state.threads.find((entry) => entry.threadId === threadId && entry.state === "active");
-      if (!thread) return;
-      thread.lastCheckedAt = new Date().toISOString();
-      thread.lastError = error.slice(0, 1_000);
-      thread.nextCheckAt = Date.now() + FAILURE_RETRY_MS;
+  /** `unreadable` means the chat itself could not be inspected, as opposed to a later step failing. */
+  async recordFailure(threadId: string, error: string, options: { unreadable?: boolean } = {}) {
+    return this.recordMiss(threadId, {
+      kind: options.unreadable ? "unreachable" : "stalled",
+      cause: options.unreadable ? "unreadable" : "failed",
+      error,
+      baseDelayMs: () => FAILURE_RETRY_MS,
+      settleAfter: RALPH_SETTLE_AFTER_MISSES,
+      describe: "every check failed",
     });
   }
 
   async recordInaccessible(threadId: string, error: string) {
-    await this.update((state) => {
+    return this.recordMiss(threadId, {
+      kind: "unreachable",
+      cause: "unreadable",
+      error,
+      baseDelayMs: () => INACCESSIBLE_RETRY_MS,
+      settleAfter: RALPH_SETTLE_AFTER_INACCESSIBLE,
+      minimumMissingMs: 0,
+      describe: "the automation browser's account cannot open this chat",
+    });
+  }
+
+  /** The chat looks exactly as it did when RALPH sent Continue, so the message changed nothing. */
+  async recordUnchanged(threadId: string) {
+    return this.recordMiss(threadId, {
+      kind: "stalled",
+      cause: "unchanged",
+      baseDelayMs: (state) => state.loopIntervalMs,
+      settleAfter: RALPH_SETTLE_AFTER_UNCHANGED,
+      minimumMissingMs: 0,
+      describe: "Continue did not change the chat",
+    });
+  }
+
+  /**
+   * Counts a check that made no progress. Each one waits twice as long as the last, up to an hour,
+   * and after enough of them over enough time the thread is settled with the reason.
+   */
+  private async recordMiss(threadId: string, options: {
+    kind: RalphSettleKind;
+    cause: NonNullable<RalphThread["missCause"]>;
+    error?: string;
+    baseDelayMs: (state: RalphStore) => number;
+    settleAfter: number;
+    minimumMissingMs?: number;
+    describe: string;
+  }) {
+    return this.update((state) => {
       const thread = state.threads.find((entry) => entry.threadId === threadId && entry.state === "active");
-      if (!thread) return;
-      thread.lastCheckedAt = new Date().toISOString();
-      thread.lastError = error.slice(0, 1_000);
-      thread.nextCheckAt = Date.now() + INACCESSIBLE_RETRY_MS;
+      if (!thread) return "missing" as const;
+      const now = Date.now();
+      thread.lastCheckedAt = new Date(now).toISOString();
+      thread.misses = (thread.misses ?? 0) + 1;
+      thread.missingSince ??= thread.lastCheckedAt;
+      thread.missCause = options.cause;
+      const missingFor = now - Date.parse(thread.missingSince);
+      const detail = options.error ? ` Last error: ${options.error.slice(0, 300)}` : "";
+      if (thread.misses >= options.settleAfter && missingFor >= (options.minimumMissingMs ?? RALPH_SETTLE_AFTER_MISSING_MS)) {
+        const span = missingFor > 0 ? ` over ${formatDuration(missingFor)}` : "";
+        settleThread(thread, options.kind, `Stopped watching: ${options.describe} on ${thread.misses} checks in a row${span}.${detail} Reopen it to watch it again.`);
+        return "settled" as const;
+      }
+      thread.lastError = options.error?.slice(0, 1_000) ??
+        (thread.misses > 1 ? `RALPH could not make progress: ${options.describe} on the last ${thread.misses} checks.` : undefined);
+      const base = options.baseDelayMs(state);
+      thread.nextCheckAt = now + Math.max(base, Math.min(base * 2 ** (thread.misses - 1), RALPH_MISS_BACKOFF_CAP_MS));
+      return "retrying" as const;
+    });
+  }
+
+  /**
+   * Decides whether RALPH may send another Continue. The count resets whenever the user wrote last.
+   * It settles the thread when the agent has been continued too often without the user, or answered
+   * Continue with the same reply again.
+   */
+  async continuationAllowed(threadId: string, input: { humanSpokeLast: boolean; replyHash: string; checkRepeats: boolean }) {
+    return this.update((state) => {
+      const thread = state.threads.find((entry) => entry.threadId === threadId && entry.state === "active");
+      if (!thread) return false;
+      if (input.humanSpokeLast) {
+        thread.autoContinues = undefined;
+        thread.repeatedReplies = undefined;
+        thread.continuedFromReply = undefined;
+        return true;
+      }
+      if (input.checkRepeats && thread.continuedFromReply === input.replyHash) {
+        thread.repeatedReplies = (thread.repeatedReplies ?? 0) + 1;
+        if (thread.repeatedReplies >= RALPH_SETTLE_AFTER_REPEATED_REPLIES) {
+          settleThread(thread, "stalled", `The agent gave the same reply to Continue ${thread.repeatedReplies} times in a row, so another Continue would not help. Reopen it to watch it again.`);
+          return false;
+        }
+      } else {
+        thread.repeatedReplies = undefined;
+      }
+      if ((thread.autoContinues ?? 0) >= RALPH_MAX_AUTO_CONTINUES) {
+        settleThread(thread, "stalled", `RALPH sent ${thread.autoContinues} Continue messages in a row without a message from you, so it stopped. Reopen it to let RALPH keep going.`);
+        return false;
+      }
+      return true;
     });
   }
 
@@ -1371,16 +1613,11 @@ export class RalphRegistry {
     });
   }
 
-  async recordComplete(threadId: string) {
+  async recordComplete(threadId: string, settled?: { kind: RalphSettleKind; reason?: string }) {
     return this.update((state) => {
       const thread = state.threads.find((entry) => entry.threadId === threadId);
       if (!thread) return false;
-      thread.state = "complete";
-      thread.lastCheckedAt = new Date().toISOString();
-      thread.attentionAt = thread.lastCheckedAt;
-      thread.activity = "idle";
-      thread.settledAt = thread.lastCheckedAt;
-      thread.lastError = undefined;
+      settleThread(thread, settled?.kind, settled?.reason);
       return true;
     });
   }
@@ -1389,6 +1626,7 @@ export class RalphRegistry {
     return this.update((state) => {
       const thread = state.threads.find((entry) => entry.threadId === threadId);
       if (!thread) return false;
+      resetSettleTracking(thread);
       thread.state = "active";
       thread.settledAt = undefined;
       thread.observedOnly = undefined;
@@ -1400,10 +1638,15 @@ export class RalphRegistry {
     });
   }
 
-  async checkpointReady(threadId: string, fingerprint: string, delayMs: number) {
+  /**
+   * "ready": RALPH may act on this state now. "waiting": the state has not been quiet long enough yet.
+   * "unchanged": RALPH already sent Continue from exactly this state, and the chat has not moved since.
+   */
+  async checkpointReady(threadId: string, fingerprint: string, delayMs: number): Promise<"ready" | "waiting" | "unchanged" | "missing"> {
     return this.update((state) => {
       const thread = state.threads.find((entry) => entry.threadId === threadId && entry.state === "active");
-      if (!thread || thread.resumedFingerprint === fingerprint) return false;
+      if (!thread) return "missing";
+      if (thread.resumedFingerprint === fingerprint) return "unchanged";
       if (thread.checkpointFingerprint !== fingerprint) {
         thread.checkpointFingerprint = fingerprint;
         thread.checkpointWakeAt = Date.now() + delayMs;
@@ -1411,13 +1654,13 @@ export class RalphRegistry {
       const wakeAt = thread.checkpointWakeAt ?? 0;
       if (wakeAt > Date.now()) {
         thread.nextCheckAt = wakeAt;
-        return false;
+        return "waiting";
       }
-      return true;
+      return "ready";
     });
   }
 
-  async recordContinuation(threadId: string, fingerprint?: string) {
+  async recordContinuation(threadId: string, fingerprint?: string, replyHash?: string) {
     await this.update((state) => {
       const thread = state.threads.find((entry) => entry.threadId === threadId && entry.state === "active");
       if (!thread) return;
@@ -1427,6 +1670,13 @@ export class RalphRegistry {
       thread.activity = "running";
       thread.activityAt = now;
       thread.settledAt = undefined;
+      thread.misses = undefined;
+      thread.missingSince = undefined;
+      thread.missCause = undefined;
+      if (replyHash) {
+        thread.autoContinues = (thread.autoContinues ?? 0) + 1;
+        thread.continuedFromReply = replyHash;
+      }
       if (fingerprint) thread.resumedFingerprint = fingerprint;
       thread.lastError = undefined;
       thread.nextCheckAt = Date.now() + state.loopIntervalMs;
@@ -1525,8 +1775,13 @@ class RalphOpenAiAuditLog {
   }
 }
 
+const WEB_JUDGE_TRANSCRIPT_CHARACTERS = 40_000;
+const WEB_JUDGE_TIMEOUT_MS = 3 * 60_000;
+const WEB_JUDGE_POLL_MS = 5_000;
+
 export class RalphController {
   private readonly inFlight = new Set<string>();
+  private webJudgeQueue: Promise<void> = Promise.resolve();
   private readonly timer: NodeJS.Timeout;
   private readonly auditLog: RalphOpenAiAuditLog;
 
@@ -1553,19 +1808,20 @@ export class RalphController {
   }
 
   private async check(thread: z.infer<typeof ralphThreadSchema>) {
+    // Failures before the chat has been read mean RALPH could not open it; later ones are its own steps.
+    let readChat = false;
     try {
       if (this.options.commands.automationPausedUntil()) return;
       if (this.options.commands.messageCooldownUntil() || await this.options.jobs?.blocksContinuation(thread.threadId)) {
         await this.options.registry.recordRunning(thread.threadId);
         return;
       }
-      const commandResult = await this.options.commands.execute({
-        feature: "ralph",
-        kind: "inspect_thread",
-        conversationUrl: thread.conversationUrl,
-      }, RALPH_BROWSER_INSPECTION_TIMEOUT_MS);
+      const located = await this.inspectAtExecutorUrl(thread);
+      const commandResult = located.result;
       if (!commandResult.ok) throw new Error(commandResult.error);
       if (commandResult.kind !== "inspect_thread") throw new Error("RALPH received the wrong support command result.");
+      // Commands below must reach the conversation where the automation browser can open it.
+      const target = located.url === thread.conversationUrl ? thread : { ...thread, conversationUrl: located.url };
       if (!await this.options.registry.isCheckCurrent(thread.threadId, thread)) return;
 
       const observedInspection = commandResult.result;
@@ -1576,9 +1832,11 @@ export class RalphController {
         return;
       }
       if (observedInspection.status === "running") {
-        await this.options.registry.recordRunning(thread.threadId);
+        await this.options.registry.recordRunning(thread.threadId, { observed: true });
         return;
       }
+      readChat = true;
+      if (thread.missCause === "unreadable" || thread.generatingSince) await this.options.registry.recordReachable(thread.threadId, { generating: false });
 
       if (!await this.options.registry.isCheckCurrent(thread.threadId, thread)) return;
       if (await this.options.jobs?.blocksContinuation(thread.threadId)) {
@@ -1587,7 +1845,7 @@ export class RalphController {
       }
       const inspection = observedByExecutor
         ? observedInspection
-        : await this.inspectExecutorBeforeContinuation(thread);
+        : await this.inspectExecutorBeforeContinuation(target);
       if (!inspection) return;
       if (!await this.options.registry.isCheckCurrent(thread.threadId, thread)) return;
 
@@ -1595,43 +1853,49 @@ export class RalphController {
       const stopBeforeSend = threadProvider === "gemini" ? true : undefined;
       // Non-worker Claude Duet channels do not rely on DOM scraping for ordinary RALPH completion checks.
       if (threadProvider === "claude-duet" && !thread.parentThreadId && inspection.assistant.synthetic) {
-        await this.options.registry.recordComplete(thread.threadId);
+        await this.options.registry.recordComplete(thread.threadId, { kind: "finished", reason: "Claude Duet replied. RALPH does not continue Duet channels." });
         return;
       }
-      const checkpoint = inspection.assistant.text.trim().match(/(?:^|\n)RALPH_STATUS: (CONTINUE|WAIT_CI|BLOCKED|COMPLETE)$/)?.[1];
-      if (checkpoint === "COMPLETE" || checkpoint === "BLOCKED") {
-        await this.options.registry.recordComplete(thread.threadId);
+      // The agent's own status line is the primary signal. The judge is only a fallback.
+      const status = parseTurnStatus(inspection.assistant.text);
+      if (status === "COMPLETE") {
+        await this.options.registry.recordComplete(thread.threadId, { kind: "finished", reason: "The agent ended with RALPH_STATUS: COMPLETE." });
         return;
       }
-      if (checkpoint === "CONTINUE" || checkpoint === "WAIT_CI") {
-        const fingerprint = createHash("sha256").update(JSON.stringify([
-          inspection.users.at(-1), inspection.assistant,
-        ])).digest("base64url");
-        if (!await this.options.registry.checkpointReady(thread.threadId, fingerprint,
-          checkpoint === "WAIT_CI" ? 5 * 60_000 : 0)) return;
+      if (status === "BLOCKED") {
+        await this.options.registry.recordComplete(thread.threadId, { kind: "blocked", reason: "The agent ended with RALPH_STATUS: BLOCKED. It needs something from you before it can go on." });
+        return;
+      }
+      const fingerprint = createHash("sha256").update(JSON.stringify([
+        inspection.users.at(-1), inspection.assistant,
+      ])).digest("base64url");
+      const replyHash = createHash("sha256").update(inspection.assistant.text).digest("base64url");
+      const humanSpokeLast = !isRalphMessage(inspection.users.at(-1)?.text);
+      if (status === "CONTINUE" || status === "WAIT_CI") {
+        const checkpoint = await this.options.registry.checkpointReady(thread.threadId, fingerprint,
+          status === "WAIT_CI" ? 5 * 60_000 : 0);
+        if (checkpoint === "unchanged") await this.options.registry.recordUnchanged(thread.threadId);
+        if (checkpoint !== "ready") return;
         if (await this.options.jobs?.blocksContinuation(thread.threadId)) return;
-        const resumed = await this.options.commands.execute({
-          feature: "ralph", kind: "send_message", targetUrl: thread.conversationUrl,
-          ...(stopBeforeSend ? { stopBeforeSend } : {}),
-          message: checkpoint === "WAIT_CI"
-            ? "Resume the saved engineering checkpoint. Inspect CI once for the saved PR head, fix actionable failures, and continue the task and verification loop. If checks are still pending, save the checkpoint and end with RALPH_STATUS: WAIT_CI."
-            : "Resume the saved checkpoint and continue the existing task. Preserve the sequential implementer and worker handoff. Do not start duplicate tasks or repeat completed work.",
-        });
-        if (!resumed.ok) throw new Error(resumed.error);
-        if (resumed.kind !== "send_message") throw new Error("Unexpected checkpoint continuation result.");
-        await this.options.registry.recordContinuation(thread.threadId, fingerprint);
+        // A CI wait legitimately repeats the same pending report, so only CONTINUE replies are compared.
+        if (!await this.options.registry.continuationAllowed(thread.threadId,
+          { humanSpokeLast, replyHash, checkRepeats: status === "CONTINUE" && !inspection.assistant.synthetic })) return;
+        await this.sendContinuation(target, fingerprint, stopBeforeSend, status === "WAIT_CI"
+          ? "Resume the saved engineering checkpoint. Inspect CI once for the saved PR head, fix actionable failures, and continue the task and verification loop. If checks are still pending, save the checkpoint and end with RALPH_STATUS: WAIT_CI."
+          : CONTINUE_MESSAGE, replyHash);
         return;
       }
       // An image-only answer is a final response, not a stopped turn.
       if (inspection.assistant.synthetic && inspection.assistant.hasMedia) {
-        await this.options.registry.recordComplete(thread.threadId);
+        await this.options.registry.recordComplete(thread.threadId, { kind: "finished", reason: "The last reply was an image, which is a finished answer." });
         return;
       }
       if (!inspection.assistant.synthetic) {
-        const { minWorkedSeconds } = await this.options.registry.settings();
+        const { minWorkedSeconds, fallbackIdleSeconds } = await this.options.registry.settings();
         // ChatGPT gates classification by worked duration; Gemini has no worked-duration badge and hits per-turn tool limits.
         if (threadProvider === "chatgpt" && (inspection.workedSeconds === null || inspection.workedSeconds <= minWorkedSeconds)) {
-          await this.options.registry.recordComplete(thread.threadId);
+          await this.options.registry.recordComplete(thread.threadId, { kind: "finished",
+            reason: `ChatGPT answered without a status line after a short turn (under ${formatDuration(minWorkedSeconds * 1000)}), so there was nothing to continue.` });
           return;
         }
         const providerDisplay = threadProvider === "gemini" ? "Gemini" : threadProvider === "claude-duet" ? "Claude Duet" : "ChatGPT";
@@ -1641,16 +1905,15 @@ export class RalphController {
         if (!inspection.assistant.text.trim()) {
           throw new Error(`RALPH could not extract the final ${providerDisplay} assistant message.`);
         }
-        const decision = await decideRalphContinuation(
-          inspection,
-          this.options.apiKey,
-          this.options.model,
-          thread.conversationUrl,
-          this.auditLog,
-        );
+        // Without a status line, give the agent's turn time to settle before asking the judge.
+        const checkpoint = await this.options.registry.checkpointReady(thread.threadId, fingerprint, fallbackIdleSeconds * 1000);
+        if (checkpoint === "unchanged") await this.options.registry.recordUnchanged(thread.threadId);
+        if (checkpoint !== "ready") return;
+        const decision = await this.decide(inspection, thread.conversationUrl);
         if (!await this.options.registry.isCheckCurrent(thread.threadId, thread)) return;
         if (decision.complete) {
-          await this.options.registry.recordComplete(thread.threadId);
+          await this.options.registry.recordComplete(thread.threadId, { kind: "finished",
+            reason: "No status line, so the judge read the chat: the work is finished or the agent is waiting for you." });
           return;
         }
       }
@@ -1660,19 +1923,9 @@ export class RalphController {
         return;
       }
       if (!await this.options.registry.isCheckCurrent(thread.threadId, thread)) return;
-
-      const sendResult = await this.options.commands.execute({
-        feature: "ralph",
-        kind: "send_message",
-        targetUrl: thread.conversationUrl,
-        ...(stopBeforeSend ? { stopBeforeSend } : {}),
-        message: "Continue",
-      });
-      if (!sendResult.ok) throw new Error(sendResult.error);
-      if (sendResult.kind !== "send_message") throw new Error("RALPH received the wrong send-message result.");
-      if (await this.options.registry.isCheckCurrent(thread.threadId, thread)) {
-        await this.options.registry.recordContinuation(thread.threadId);
-      }
+      if (!await this.options.registry.continuationAllowed(thread.threadId,
+        { humanSpokeLast, replyHash, checkRepeats: !inspection.assistant.synthetic })) return;
+      await this.sendContinuation(target, inspection.assistant.synthetic ? undefined : fingerprint, stopBeforeSend, CONTINUE_MESSAGE, replyHash);
     } catch (error) {
       if (!await this.options.registry.isCheckCurrent(thread.threadId, thread)) return;
       const message = error instanceof Error ? error.message : String(error);
@@ -1686,7 +1939,121 @@ export class RalphController {
         return;
       }
       console.error(`[ralph] thread=${JSON.stringify(thread.conversationUrl)} failed: ${message}`);
-      await this.options.registry.recordFailure(thread.threadId, message);
+      await this.options.registry.recordFailure(thread.threadId, message, { unreadable: !readChat });
+    }
+  }
+
+  /** Asks the OpenAI API judge; on any failure, asks the same question once in a temporary ChatGPT chat. */
+  private async decide(inspection: Extract<ThreadInspection, { status: "idle" }>, conversationUrl: string) {
+    try {
+      return await decideRalphContinuation(inspection, this.options.apiKey, this.options.model, conversationUrl, this.auditLog);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      console.warn(`[ralph] API judge failed for ${JSON.stringify(conversationUrl)}; asking a temporary ChatGPT chat. ${reason.slice(0, 300)}`);
+      const run = this.webJudgeQueue.then(() => this.decideInTemporaryChat(inspection, conversationUrl));
+      this.webJudgeQueue = run.then(() => undefined, () => undefined);
+      try {
+        return await run;
+      } catch (webError) {
+        const webReason = webError instanceof Error ? webError.message : String(webError);
+        throw new Error(`${reason} The ChatGPT web judge also failed: ${webReason}`);
+      }
+    }
+  }
+
+  private async decideInTemporaryChat(inspection: Extract<ThreadInspection, { status: "idle" }>, conversationUrl: string) {
+    const commands = this.options.commands;
+    const sent = await commands.execute({
+      feature: "threadMessaging",
+      kind: "send_message",
+      targetUrl: "https://chatgpt.com/",
+      provider: "chatgpt",
+      temporary: true,
+      message: webJudgePrompt(formatTranscript(ralphJudgeTranscript(inspection), WEB_JUDGE_TRANSCRIPT_CHARACTERS)),
+    });
+    if (!sent.ok) throw new Error(`The ChatGPT web judge could not start: ${sent.error}`);
+    if (sent.kind !== "send_message") throw new Error("The ChatGPT web judge received the wrong send result.");
+    const judgeUrl = sent.result.conversationUrl;
+    try {
+      const deadline = Date.now() + WEB_JUDGE_TIMEOUT_MS;
+      while (Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, WEB_JUDGE_POLL_MS));
+        const result = await commands.execute({ feature: "threadMessaging", kind: "inspect_thread", conversationUrl: judgeUrl },
+          RALPH_BROWSER_INSPECTION_TIMEOUT_MS);
+        if (!result.ok) throw new Error(`The ChatGPT web judge could not be read: ${result.error}`);
+        if (result.kind !== "inspect_thread") throw new Error("The ChatGPT web judge received the wrong inspection result.");
+        if (result.result.status !== "idle") continue;
+        const verdict = parseJudgeVerdict(result.result.assistant.text);
+        if (!verdict) throw new Error("The ChatGPT web judge must answer CONTINUE or COMPLETE.");
+        await this.auditLog.write("web_judge_succeeded", { thread: conversationUrl, judge: judgeUrl, action: verdict.toLowerCase() })
+          .catch(() => undefined);
+        return { complete: verdict === "COMPLETE" };
+      }
+      throw new Error("The ChatGPT web judge did not answer in time.");
+    } finally {
+      // The judge chat is temporary; drop any registration the extension made and close its tab.
+      try {
+        await this.options.registry.remove(parseConversationUrl(judgeUrl).threadId);
+      } catch {
+        // Nothing was registered.
+      }
+      if (commands.hasBrowser("threadLifecycle")) {
+        await commands.execute({ feature: "threadLifecycle", kind: "close_thread", conversationUrl: judgeUrl }, 60_000)
+          .catch(() => undefined);
+      }
+    }
+  }
+
+  /**
+   * Inspects the conversation where the automation browser can open it. A Gemini chat registered from
+   * another browser may carry that browser's account number; when it does not load, try the aliased
+   * account once and remember the URL that works.
+   */
+  private async inspectAtExecutorUrl(thread: z.infer<typeof ralphThreadSchema>) {
+    const inspect = (conversationUrl: string) => this.options.commands.execute({
+      feature: "ralph",
+      kind: "inspect_thread",
+      conversationUrl,
+    }, RALPH_BROWSER_INSPECTION_TIMEOUT_MS);
+    const url = thread.executorUrl ?? thread.conversationUrl;
+    let first: Awaited<ReturnType<typeof inspect>> | undefined;
+    let firstError: unknown;
+    try {
+      first = await inspect(url);
+    } catch (error) {
+      firstError = error;
+    }
+    const unreachable = !first || !first.ok || (first.kind === "inspect_thread" && first.result.status === "loading");
+    const alias = unreachable ? geminiExecutorAlias(url) : undefined;
+    if (alias) {
+      try {
+        const second = await inspect(alias);
+        if (second.ok && second.kind === "inspect_thread" && second.result.status !== "loading") {
+          await this.options.registry.setExecutorUrl(thread.threadId, alias);
+          console.warn(`[ralph] thread=${JSON.stringify(thread.conversationUrl)} opens as ${JSON.stringify(alias)} in the automation browser.`);
+          return { url: alias, result: second };
+        }
+      } catch {
+        // Keep the original result; the alias did not help.
+      }
+    }
+    if (!first) throw firstError;
+    return { url, result: first };
+  }
+
+  private async sendContinuation(thread: z.infer<typeof ralphThreadSchema>, fingerprint: string | undefined,
+    stopBeforeSend: true | undefined, message: string, replyHash?: string) {
+    const sendResult = await this.options.commands.execute({
+      feature: "ralph",
+      kind: "send_message",
+      targetUrl: thread.conversationUrl,
+      ...(stopBeforeSend ? { stopBeforeSend } : {}),
+      message,
+    });
+    if (!sendResult.ok) throw new Error(sendResult.error);
+    if (sendResult.kind !== "send_message") throw new Error("RALPH received the wrong send-message result.");
+    if (await this.options.registry.isCheckCurrent(thread.threadId, thread)) {
+      await this.options.registry.recordContinuation(thread.threadId, fingerprint, replyHash);
     }
   }
 
@@ -1706,7 +2073,7 @@ export class RalphController {
       return undefined;
     }
     if (result.result.status === "running") {
-      await this.options.registry.recordRunning(thread.threadId);
+      await this.options.registry.recordRunning(thread.threadId, { observed: true });
       return undefined;
     }
     return result.result;
@@ -1787,6 +2154,79 @@ function responseTokenUsage(value: unknown) {
   };
 }
 
+const RALPH_JUDGE_INSTRUCTION = [
+  "You are the fallback judge for an automation loop that keeps an AI agent working until its task is done.",
+  "The agent was told to end every reply with a RALPH_STATUS line, but its last reply has none and the conversation has been idle for a while.",
+  "Read the whole conversation and decide whether the automation should send the agent the message Continue.",
+  "The working agent is more capable than you and already has the full conversation, so do not plan or choose how it should work.",
+  "If work clearly remains and the agent stopped early (it ran out of tool calls, time, or output; it said it will continue or do a next step; or it was cut off mid-task), reply with exactly CONTINUE.",
+  "If the request is finished, the agent answered a question, or it is waiting for the user (a question, a decision, a credential, or missing access), reply with exactly COMPLETE. Sending Continue to an agent that is waiting for the user wastes a turn.",
+  "Reply with one word only. Do not explain, add steps, or repeat completed work.",
+].join(" ");
+
+/** The one-shot prompt for the web judge: the same question, asked in a temporary ChatGPT chat. */
+export function webJudgePrompt(transcript: string) {
+  return [
+    RALPH_JUDGE_INSTRUCTION,
+    "Do not use any tools, connectors, search, files, or code. Answer only from the conversation below.",
+    "",
+    "--- CONVERSATION ---",
+    transcript,
+    "--- END CONVERSATION ---",
+    "",
+    "Reply with exactly one word: CONTINUE or COMPLETE.",
+  ].join("\n");
+}
+
+/** Reads the web judge's one-word verdict, tolerating trailing punctuation or formatting. */
+export function parseJudgeVerdict(text: string): "CONTINUE" | "COMPLETE" | undefined {
+  const match = /(?:^|\s|[*_`])(CONTINUE|COMPLETE)[\s*_`.!]*$/i.exec(text.trim());
+  return match ? match[1]!.toUpperCase() as "CONTINUE" | "COMPLETE" : undefined;
+}
+
+/**
+ * Parses GEMINI_ACCOUNT_ALIASES, such as "1:0,6:4,2:8": a Google account number in the user's other
+ * browser, then the number of the same account in the automation browser.
+ */
+export function geminiAccountAliases(value = process.env.GEMINI_ACCOUNT_ALIASES): Map<number, number> {
+  const aliases = new Map<number, number>();
+  for (const entry of (value ?? "").split(",")) {
+    const match = /^\s*(\d{1,2})\s*[:=]\s*(\d{1,2})\s*$/.exec(entry);
+    if (match) aliases.set(Number(match[1]), Number(match[2]));
+  }
+  return aliases;
+}
+
+/** The same Gemini conversation under the automation browser's account number, if an alias applies. */
+export function geminiExecutorAlias(conversationUrl: string, aliases = geminiAccountAliases()): string | undefined {
+  let url: URL;
+  try {
+    url = new URL(conversationUrl);
+  } catch {
+    return undefined;
+  }
+  if (url.hostname !== "gemini.google.com") return undefined;
+  const match = /^\/u\/(\d{1,2})(\/.*)$/.exec(url.pathname);
+  if (!match) return undefined;
+  const target = aliases.get(Number(match[1]));
+  if (target === undefined || target === Number(match[1])) return undefined;
+  url.pathname = `/u/${target}${match[2]}`;
+  return url.toString();
+}
+
+function ralphJudgeTranscript(inspection: Extract<ThreadInspection, { status: "idle" }>): TranscriptEntry[] {
+  if (inspection.transcript?.length) {
+    const entries = [...inspection.transcript];
+    // The transcript is read from the page; make sure it ends with the same final reply RALPH inspected.
+    if (entries.at(-1)?.role !== "assistant") entries.push({ role: "assistant", text: inspection.assistant.text });
+    return entries;
+  }
+  return [
+    ...inspection.users.map((message) => ({ role: "user" as const, text: message.text })),
+    { role: "assistant", text: inspection.assistant.text },
+  ];
+}
+
 async function decideRalphContinuation(
   inspection: Extract<ThreadInspection, { status: "idle" }>,
   apiKey: string | undefined,
@@ -1795,18 +2235,8 @@ async function decideRalphContinuation(
   auditLog: RalphOpenAiAuditLog,
 ) {
   if (!apiKey) throw new Error("OPENAI_API_KEY is required for RALPH continuation decisions.");
-  const transcript = [
-    ...inspection.users.map((message) => `USER:\n${message.text}`),
-    `ASSISTANT:\n${inspection.assistant.text}`,
-  ].join("\n\n");
-  const instruction = [
-    "You classify whether another agent has finished the user's request.",
-    "An idle turn may be finished or waiting for input. Judge the transcript without assuming a fixed tool-access time limit.",
-    "The working agent is more capable than you and already has the full conversation, so do not plan or choose how it should work.",
-    "Based only on all user messages and the final assistant message below, reply with exactly COMPLETE if the request is finished.",
-    "If work remains, reply with exactly CONTINUE. Do not write a continuation prompt. The working agent decides what to do next.",
-    "Do not explain, add steps, or repeat completed work.",
-  ].join(" ");
+  const transcript = formatTranscript(ralphJudgeTranscript(inspection));
+  const instruction = RALPH_JUDGE_INSTRUCTION;
   const requestBody = {
     model,
     reasoning: { effort: "low" },
@@ -2045,6 +2475,8 @@ export function ralphRegistrationHandler(
         commands?.cancelThreadChecks(threadId);
         commands?.cancelThreadAutomation(threadId);
         await registry.remove(threadId);
+        // The extension removes a thread when its watched tab closes; log it so removals can be traced.
+        console.info(`[ralph] stopped watching ${JSON.stringify(parsed.data.conversationUrl)}: its tab was closed.`);
         res.json({ status: "removed" });
         return;
       }
@@ -2143,7 +2575,7 @@ export function ralphThreadCompleteHandler(registry: RalphRegistry, extensionTok
       res.status(400).json({ error: "Invalid RALPH thread id." });
       return;
     }
-    const completed = await registry.recordComplete(parsed.data);
+    const completed = await registry.recordComplete(parsed.data, { kind: "manual", reason: "You marked it complete." });
     if (!completed) {
       res.status(404).json({ error: "RALPH thread not found." });
       return;
@@ -2210,6 +2642,7 @@ export function ralphSettingsPutHandler(registry: RalphRegistry, extensionToken:
   const bodySchema = z.object({
     loopIntervalSeconds: ralphLoopIntervalSecondsSchema.optional(),
     minWorkedSeconds: ralphStoreSchema.shape.minWorkedSeconds.optional(),
+    fallbackIdleSeconds: ralphStoreSchema.shape.fallbackIdleSeconds.unwrap().optional(),
     subagentProjectUrl: z.string().max(2048).nullable().optional(),
     geminiAccounts: z.array(geminiAccountIndexSchema).min(1).max(20).optional(),
     geminiModel: z.string().trim().min(1).max(60).optional(),
@@ -2217,6 +2650,7 @@ export function ralphSettingsPutHandler(registry: RalphRegistry, extensionToken:
   }).strict().refine((value) =>
     value.loopIntervalSeconds !== undefined ||
     value.minWorkedSeconds !== undefined ||
+    value.fallbackIdleSeconds !== undefined ||
     value.subagentProjectUrl !== undefined ||
     value.geminiAccounts !== undefined ||
     value.geminiModel !== undefined ||
@@ -2235,6 +2669,9 @@ export function ralphSettingsPutHandler(registry: RalphRegistry, extensionToken:
       }
       if (parsed.data.minWorkedSeconds !== undefined) {
         await registry.setMinWorkedSeconds(parsed.data.minWorkedSeconds);
+      }
+      if (parsed.data.fallbackIdleSeconds !== undefined) {
+        await registry.setFallbackIdleSeconds(parsed.data.fallbackIdleSeconds);
       }
       if (parsed.data.subagentProjectUrl !== undefined) {
         await registry.setSubagentProjectUrl(parsed.data.subagentProjectUrl);
@@ -2345,11 +2782,18 @@ export class ThreadPreparationCoordinator {
       slotHeld = true;
       if (!observerCanPrepare) await this.commands.ensureBrowser("threadPreparation", this.launchBrowser);
 
-      const result = await this.commands.execute({
+      const prepare = (url: string) => this.commands.execute({
         feature: "threadPreparation",
         kind: "prepare_thread",
-        conversationUrl,
+        conversationUrl: url,
       }, RALPH_PREPARE_TIMEOUT_MS);
+      let result = await prepare(conversationUrl);
+      // A Gemini chat observed in another browser may use that browser's account number.
+      const alias = !result.ok ? geminiExecutorAlias(conversationUrl) : undefined;
+      if (alias) {
+        const retried = await prepare(alias).catch(() => undefined);
+        if (retried?.ok) result = retried;
+      }
       if (!result.ok) throw new Error(result.error);
       if (result.kind !== "prepare_thread") throw new Error("Thread preparation received the wrong support command result.");
       this.prepared.add(threadId);
@@ -2451,25 +2895,45 @@ export function threadObservationHandler(
   };
 }
 
-/** The worker is told in its prompt to use the connector; the composer is never driven to @-attach it. */
-export function connectorInstruction() {
-  const name = process.env.CHATGPT_WORKER_CONNECTOR_NAME ?? "Codex";
-  return `Use the ${JSON.stringify(name)} connector for all local work (terminal, files, and browser_* tools). Call its tools directly; the connector is already available to you.`;
+/**
+ * Turns a worker's final chat reply into a report when the worker could not write the report file.
+ * Returns undefined unless the reply contains an "Outcome:" line, which every report starts with.
+ */
+export function reportFromChatReply(reply: string): string | undefined {
+  const start = /^[ \t>*_]*Outcome:[ \t]*\**[ \t]*(passed|failed|blocked)\b/im.exec(reply);
+  if (!start) return undefined;
+  const lines = reply.slice(start.index).replace(/^[ \t>*_]+/, "").split(/\r?\n/);
+  while (lines.length > 0 && (!lines.at(-1)!.trim() || parseTurnStatus(lines.at(-1)!))) lines.pop();
+  const [outcome, ...rest] = lines;
+  if (outcome === undefined) return undefined;
+  const remainder = outcome.replace(/^Outcome:[ \t]*\**[ \t]*(?:passed|failed|blocked)\b[*_ \t.:-]*/i, "").trim();
+  return [
+    `Outcome: ${start[1]!.toLowerCase()}`,
+    "",
+    "(Captured from the worker's chat reply because it did not write the report file.)",
+    ...(remainder ? [remainder] : []),
+    ...rest,
+  ].join("\n").trim();
 }
+
+/** The ChatGPT display name of the user's Control connector, which the extension @-attaches to worker chats. */
+export function workerConnectorName() {
+  return process.env.CHATGPT_WORKER_CONNECTOR_NAME?.trim() || "Codex";
+}
+
 
 function agentPrompt(message: string, jobId: string, resultPath: string, provider: AgentProvider = "chatgpt") {
   const roleLabel = provider === "gemini" ? "Gemini worker" : provider === "claude-duet" ? "Claude Duet worker" : "ChatGPT worker";
   const providerNotes = provider === "gemini"
     ? [
         "Use the local Control connector (terminal, files, and browser_* tools) directly for all local work.",
-        "If you approach Gemini's per-turn tool-call limit before publishing the report, summarize your current progress cleanly and end the turn with RALPH_STATUS: CONTINUE so the RALPH loop automatically sends Continue.",
       ]
     : provider === "claude-duet"
       ? [
           "Use the local Control connector (terminal, files, and browser_* tools) directly for all local work on this machine.",
           "Other agents do not need to scrape messages from this Claude Duet channel: publishing the final report file below is the authoritative completion signal to the parent agent.",
         ]
-      : [connectorInstruction()];
+      : [];
   return [
     message.trim(),
     "",
@@ -2481,6 +2945,9 @@ function agentPrompt(message: string, jobId: string, resultPath: string, provide
     "Begin the report with Outcome: passed, Outcome: failed, or Outcome: blocked. Then include the tested workspace and revision, each check's expected and observed result, pass or fail, reproduction steps, evidence paths, and any blocker. An unsuccessful test or missing login is a reportable result.",
     `When finished, write your complete report to ${JSON.stringify(resultPath + ".tmp")} with terminal, then rename that file to ${JSON.stringify(resultPath)}. The rename marks the assignment done and releases the waiting parent request.`,
     "Publish a report even if checks fail or access is blocked. Include observed progress and the exact blocker. After the rename succeeds, end the turn. No thread binding or completion tool is required.",
+    "",
+    TURN_STATUS_PROTOCOL,
+    "End with RALPH_STATUS: COMPLETE only after the report rename succeeds. If you stop before that, end with RALPH_STATUS: CONTINUE.",
   ].join("\n");
 }
 
@@ -2529,6 +2996,9 @@ export async function startSubagentJob(job: SubagentJob, message: string,
       targetUrl,
       provider,
       ...(provider === "chatgpt" && !job.requestedTargetUrl ? { temporary: true } : {}),
+      // A new ChatGPT chat has no connectors. Without this @-attachment the worker has no terminal and
+      // cannot read files or publish its report.
+      ...(provider === "chatgpt" ? { connectorName: workerConnectorName() } : {}),
       ...(createChannel ? { createChannel: true, channelName } : {}),
       ...(stopBeforeSend ? { stopBeforeSend: true } : {}),
       ...(geminiModel ? { geminiModel } : {}),
@@ -2850,21 +3320,35 @@ export class SubagentResultController {
   private async inspectUnreportedWorker(jobId: string, conversationUrl: string) {
     await this.commands.ensureBrowser("threadMessaging", this.launchBrowser);
     const provider = parseConversationUrl(conversationUrl).provider;
+    let status: ReturnType<typeof parseTurnStatus>;
+    let reply: string | undefined;
     if (provider !== "claude-duet") {
       const inspection = await this.commands.execute({ feature: "threadMessaging", kind: "inspect_thread", conversationUrl });
       if (!inspection.ok) throw new Error(inspection.error);
       if (inspection.kind !== "inspect_thread") throw new Error("Unexpected worker inspection result.");
       if (inspection.result.status !== "idle") return;
+      reply = inspection.result.assistant.text;
+      status = parseTurnStatus(reply);
     }
     await this.jobs.collectReport(jobId);
     const current = await this.jobs.job(jobId);
     if (current?.state !== "pending" || current.paused || current.stopping ||
         (current.childThreadId && await this.jobs.blocksContinuation(current.childThreadId)) ||
         (current.childThreadId && this.commands.isThreadPaused(current.childThreadId))) return;
+    // A worker that finished or is blocked but could not write the file (for example, because its chat has
+    // no connector) would otherwise be nudged forever. Its reply already holds the report, so publish that.
+    const chatReport = status === "COMPLETE" || status === "BLOCKED" ? reportFromChatReply(reply ?? "") : undefined;
+    if (chatReport) {
+      await this.jobs.complete(jobId, chatReport);
+      return;
+    }
     const resumed = await this.commands.execute({
       feature: "threadMessaging", kind: "send_message", targetUrl: conversationUrl, provider,
       ...(provider === "gemini" ? { stopBeforeSend: true } : {}),
-      message: `Resume your existing assignment from its current state. Do not repeat completed checks. If work remains, continue it. If you are finished or blocked, publish your complete report, including observed failures and blockers. Write it to ${JSON.stringify(current.resultPath + ".tmp")}, then rename it to ${JSON.stringify(current.resultPath)}. The report file is the completion signal.`,
+      // A worker that said CONTINUE only needs Continue. Any other idle worker still owes its report.
+      message: status === "CONTINUE"
+        ? CONTINUE_MESSAGE
+        : `Resume your existing assignment from its current state. Do not repeat completed checks. If work remains, continue it. If you are finished or blocked, publish your complete report, including observed failures and blockers. Write it to ${JSON.stringify(current.resultPath + ".tmp")}, then rename it to ${JSON.stringify(current.resultPath)}. The report file is the completion signal. End your reply with exactly one final line: RALPH_STATUS: COMPLETE after the rename succeeds, or RALPH_STATUS: CONTINUE if work remains.`,
     });
     if (!resumed.ok) throw new Error(resumed.error);
     if (resumed.kind !== "send_message") throw new Error("Unexpected worker continuation result.");

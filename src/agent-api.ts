@@ -21,6 +21,7 @@ import {
 	type AgentProvider,
 } from "./providers.js";
 import { SubagentAdmissionError, type SubagentJobRegistry } from "./subagent-jobs.js";
+import { TURN_STATUS_PROTOCOL } from "./turn-status.js";
 
 const startSchema = z.object({
 	prompt: z.string().trim().min(1).max(180_000),
@@ -177,6 +178,7 @@ export function createAgentApi(input: {
 			const targetUrl = projectUrl && provider === "chatgpt"
 				? normalizeSubagentProjectUrl(projectUrl)
 				: defaultStartUrlForProvider(provider, resolvedGeminiAccount);
+			const continuation = ralph ?? (provider === "gemini");
 			const createChannel = provider === "claude-duet" ? (parsed.data.createChannel ?? Boolean(channelName)) : false;
 			const resolvedChannelName = createChannel ? (channelName ?? defaultChannelNameForJob(randomUUID(), prompt)) : undefined;
 			await input.commands.ensureBrowser("threadMessaging", input.launchBrowser);
@@ -188,7 +190,8 @@ export function createAgentApi(input: {
 				...(createChannel ? { createChannel: true, channelName: resolvedChannelName } : {}),
 				...(resolvedGeminiModel ? { geminiModel: resolvedGeminiModel } : {}),
 				...(resolvedGeminiThinkingLevel ? { geminiThinkingLevel: resolvedGeminiThinkingLevel } : {}),
-				message: prompt,
+				// Threads with automatic continuation must report their turn status.
+				message: continuation ? `${prompt.trim()}\n\n${TURN_STATUS_PROTOCOL}` : prompt,
 			});
 			if (!result.ok) { res.status(502).json({ error: result.error, deliveryUncertain: result.deliveryUncertain ?? true }); return; }
 			if (result.kind !== "send_message") { res.status(500).json({ error: "Unexpected create result." }); return; }
@@ -196,7 +199,7 @@ export function createAgentApi(input: {
 			input.preparer.markPrepared(saved.conversationUrl);
 			await input.registry.register(saved.conversationUrl, {
 				manual: true,
-				checkForCompletion: ralph ?? (saved.provider === "gemini"),
+				checkForCompletion: continuation,
 				title: result.result.title,
 			});
 			res.json({

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Control Support",
-  "version": "1.22.0",
+  "version": "1.24.1",
   "description": "Runs bounded ChatGPT, Gemini, and Claude Duet tasks, stores reports, and delivers completion to parent agents.",
   "permissions": [
     "alarms",

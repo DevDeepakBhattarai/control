@@ -38,6 +38,11 @@ const SUPPORT_POLL_ALARM = "local-codex-support/poll";
 const SUPPORT_POLL_PERIOD_MINUTES = 1;
 const PAGE_HEALTH_CHECK_INTERVAL_MS = 3 * 60_000;
 let pollGeneration = 0;
+// One claim loop per mode. A restart never aborts a claim in flight: the server may already have handed
+// out a command, and discarding that response would leave the command claimed until it times out.
+// The controllers exist only for an explicit shutdown.
+const activePolls = new Map();
+const POLL_REQUEST_TIMEOUT_MS = 60_000;
 let pollController = null;
 let voicePollController = null;
 const reportedRalphConversations = new Set();
@@ -1003,6 +1008,13 @@ async function executeCommandOnce(command, browserId) {
         await forgetOwnedThreadTab(existingConversation, tabId);
         keepCreatedTab = false;
       }
+      // Gemini sends an account that does not own a saved conversation elsewhere. Account numbers differ
+      // between browsers, so this is common for chats observed in another browser. Back off instead of
+      // reopening it every few minutes; the server may retry it under the matching account.
+      if (existingConversation && new URL(existingConversation).hostname === "gemini.google.com") {
+        await markThreadInaccessible(existingConversation);
+        throw new Error("CHATGPT_THREAD_INACCESSIBLE: Gemini redirected away from this saved conversation, so the signed-in account in the automation browser cannot open it.");
+      }
       throw new Error("ChatGPT automation was redirected away from the requested target.");
     }
 
@@ -1358,10 +1370,9 @@ async function pollCommands(generation, voiceOnly = false) {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${config.extensionToken}` },
         body: JSON.stringify({ browserId, features, openThreads }),
-        signal: controller.signal,
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(POLL_REQUEST_TIMEOUT_MS)]),
         redirect: "error",
       });
-      if (generation !== pollGeneration) return;
       const voiceUrl = response.headers.get("X-Voice-Conversation-Url");
       if (voiceUrl !== null) await extensionApi.storage.local.set({ serverVoiceConversationUrl: conversationUrl(voiceUrl) });
       const pausedUntil = Number(response.headers.get("X-Automation-Paused-Until"));
@@ -1370,11 +1381,13 @@ async function pollCommands(generation, voiceOnly = false) {
       }
       if (idleObserver) return;
       if (response.status === 204) continue;
+      if (!response.ok && generation !== pollGeneration) return;
       if (!response.ok) {
         await sleep(1000);
         continue;
       }
       const command = await response.json();
+      // Run a claimed command even if polling restarted meanwhile; the loop then exits for the new generation.
       if (command?.id) await executeCommand(command, browserId);
     } catch (error) {
       if (controller.signal.aborted || generation !== pollGeneration || idleObserver) return;
@@ -1388,11 +1401,25 @@ async function pollCommands(generation, voiceOnly = false) {
 
 function restartPolling() {
   pollGeneration += 1;
-  pollController?.abort();
-  voicePollController?.abort();
-  const generation = pollGeneration;
-  void pollCommands(generation);
-  void pollCommands(generation, true);
+  startPolling(false);
+  startPolling(true);
+}
+
+const restartRequested = new Set();
+
+function startPolling(voiceOnly) {
+  // A running loop finishes its current claim, sees the new generation, and the next loop starts after it.
+  if (activePolls.has(voiceOnly)) {
+    restartRequested.add(voiceOnly);
+    return;
+  }
+  const run = pollCommands(pollGeneration, voiceOnly)
+    .catch((error) => console.warn("Control Support command polling failed:", error))
+    .finally(() => {
+      activePolls.delete(voiceOnly);
+      if (restartRequested.delete(voiceOnly)) startPolling(voiceOnly);
+    });
+  activePolls.set(voiceOnly, run);
 }
 
 function sleep(ms) {

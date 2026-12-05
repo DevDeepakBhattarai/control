@@ -97,6 +97,7 @@ try {
     for (const change of ["running", "disabled", "reenrolled"]) {
       const raceDirectory = path.join(directory, `classifier-${decision}-${change}`);
       const raceRegistry = await RalphRegistry.open(raceDirectory);
+      await raceRegistry.setFallbackIdleSeconds(0);
       const raceCommands = new SupportCommandBus();
       const raceProject = "g-p-6a87fafd6d948191ab3338e485c07c39";
       const raceUrl = change === "reenrolled" ? url.replace("/c/", `/g/${raceProject}/c/`) : url;

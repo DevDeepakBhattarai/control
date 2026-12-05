@@ -10,6 +10,7 @@ import { McpServer, InMemoryTransport } from "@modelcontextprotocol/server";
 import { THREAD_SYNC_AGENT_INSTRUCTION, THREAD_SYNC_WIDGET_URI, ThreadSyncRegistry, parseConversationUrl, prepareThreadSync, registerThreadSync, threadSyncBindHandler, threadSyncBindUrl } from "../dist/thread-sync.js";
 import { RalphController, RalphRegistry, SupportCommandBus, ThreadPreparationCoordinator, ThreadTabCleanupController, parseRalphProjectId, ralphRegistrationHandler, ralphSettingsGetHandler, ralphSettingsPutHandler, ralphThreadActiveHandler, ralphThreadCheckHandler, ralphThreadCompleteHandler, ralphThreadsGetHandler, registerChatGptAgents, supportCommandClaimHandler, threadObservationHandler } from "../dist/chatgpt-support.js";
 import { SubagentJobRegistry } from "../dist/subagent-jobs.js";
+import { CONTINUE_MESSAGE } from "../dist/turn-status.js";
 
 const temporaryRoot = await mkdtemp(path.join(os.tmpdir(), "control-thread-sync-test-"));
 const projectId = "g-p-6a87fafd6d948191ab3338e485c07c39";
@@ -528,16 +529,16 @@ try {
   }
   const getRalphSettings = ralphSettingsGetHandler(timingRegistry, sync.extensionToken);
   const putRalphSettings = ralphSettingsPutHandler(timingRegistry, sync.extensionToken);
-  assert.deepEqual((await requestRalphSettings(getRalphSettings)).body, { geminiAccounts: [1, 2], geminiModel: "Neon", geminiThinkingLevel: "high", loopIntervalSeconds: 180, minWorkedSeconds: 1800, subagentProjectUrl: undefined });
+  assert.deepEqual((await requestRalphSettings(getRalphSettings)).body, { fallbackIdleSeconds: 600, geminiAccounts: [1, 2], geminiModel: "Neon", geminiThinkingLevel: "high", loopIntervalSeconds: 180, minWorkedSeconds: 1800, subagentProjectUrl: undefined });
   assert.equal((await requestRalphSettings(getRalphSettings, undefined, "Bearer wrong")).status, 401);
   const intervalChangedAt = Date.now();
   assert.deepEqual((await requestRalphSettings(putRalphSettings, { loopIntervalSeconds: 120 })).body,
-    { geminiAccounts: [1, 2], geminiModel: "Neon", geminiThinkingLevel: "high", loopIntervalSeconds: 120, minWorkedSeconds: 1800, subagentProjectUrl: undefined });
+    { fallbackIdleSeconds: 600, geminiAccounts: [1, 2], geminiModel: "Neon", geminiThinkingLevel: "high", loopIntervalSeconds: 120, minWorkedSeconds: 1800, subagentProjectUrl: undefined });
   const [rescheduledThread] = await timingRegistry.threads();
   assert.ok(rescheduledThread.nextCheckAt >= intervalChangedAt + 119_900 &&
     rescheduledThread.nextCheckAt <= intervalChangedAt + 120_100,
     "changing the check interval reschedules active threads from the current time");
-  assert.deepEqual((await requestRalphSettings(getRalphSettings)).body, { geminiAccounts: [1, 2], geminiModel: "Neon", geminiThinkingLevel: "high", loopIntervalSeconds: 120, minWorkedSeconds: 1800, subagentProjectUrl: undefined });
+  assert.deepEqual((await requestRalphSettings(getRalphSettings)).body, { fallbackIdleSeconds: 600, geminiAccounts: [1, 2], geminiModel: "Neon", geminiThinkingLevel: "high", loopIntervalSeconds: 120, minWorkedSeconds: 1800, subagentProjectUrl: undefined });
   assert.equal((await requestRalphSettings(putRalphSettings, { loopIntervalSeconds: 119 })).status, 400);
   assert.equal((await requestRalphSettings(putRalphSettings, { minWorkedSeconds: -1 })).status, 400);
   assert.equal((await requestRalphSettings(putRalphSettings, { minWorkedSeconds: 86_401 })).status, 400);
@@ -545,10 +546,10 @@ try {
   assert.equal((await (await RalphRegistry.open(timingRoot)).settings()).minWorkedSeconds, 1801, "the worked-duration setting survives restart independently of the polling interval");
   await requestRalphSettings(putRalphSettings, { minWorkedSeconds: 1800 });
   assert.deepEqual(await (await RalphRegistry.open(timingRoot)).settings(),
-    { geminiAccounts: [1, 2], geminiModel: "Neon", geminiThinkingLevel: "high", loopIntervalSeconds: 120, minWorkedSeconds: 1800, subagentProjectUrl: undefined },
+    { fallbackIdleSeconds: 600, geminiAccounts: [1, 2], geminiModel: "Neon", geminiThinkingLevel: "high", loopIntervalSeconds: 120, minWorkedSeconds: 1800, subagentProjectUrl: undefined },
     "the RALPH check interval survives a server restart");
   assert.deepEqual((await requestRalphSettings(putRalphSettings, { minWorkedSeconds: 1800, subagentProjectUrl: namedProjectHome })).body,
-    { geminiAccounts: [1, 2], geminiModel: "Neon", geminiThinkingLevel: "high", loopIntervalSeconds: 120, minWorkedSeconds: 1800, subagentProjectUrl: namedProjectHome });
+    { fallbackIdleSeconds: 600, geminiAccounts: [1, 2], geminiModel: "Neon", geminiThinkingLevel: "high", loopIntervalSeconds: 120, minWorkedSeconds: 1800, subagentProjectUrl: namedProjectHome });
   assert.equal((await (await RalphRegistry.open(timingRoot)).settings()).subagentProjectUrl, namedProjectHome,
     "the Sub-agent project is persisted by the server");
 
@@ -570,7 +571,7 @@ try {
   }));
   const oldIntervalOpenedAt = Date.now();
   const migratedIntervalRegistry = await RalphRegistry.open(oldIntervalRoot);
-  assert.deepEqual(await migratedIntervalRegistry.settings(), { geminiAccounts: [1, 2], geminiModel: "Neon", geminiThinkingLevel: "high", loopIntervalSeconds: 180, minWorkedSeconds: 1800, subagentProjectUrl: undefined },
+  assert.deepEqual(await migratedIntervalRegistry.settings(), { fallbackIdleSeconds: 600, geminiAccounts: [1, 2], geminiModel: "Neon", geminiThinkingLevel: "high", loopIntervalSeconds: 180, minWorkedSeconds: 1800, subagentProjectUrl: undefined },
     "the previous 25-minute default migrates to the repeated 3-minute check interval");
   const [migratedIntervalThread] = await migratedIntervalRegistry.threads();
   assert.ok(migratedIntervalThread.nextCheckAt >= oldIntervalOpenedAt + 179_900 &&
@@ -594,7 +595,7 @@ try {
   }));
   const interimOpenedAt = Date.now();
   const interimIntervalRegistry = await RalphRegistry.open(interimIntervalRoot);
-  assert.deepEqual(await interimIntervalRegistry.settings(), { geminiAccounts: [1, 2], geminiModel: "Neon", geminiThinkingLevel: "high", loopIntervalSeconds: 180, minWorkedSeconds: 1800, subagentProjectUrl: undefined },
+  assert.deepEqual(await interimIntervalRegistry.settings(), { fallbackIdleSeconds: 600, geminiAccounts: [1, 2], geminiModel: "Neon", geminiThinkingLevel: "high", loopIntervalSeconds: 180, minWorkedSeconds: 1800, subagentProjectUrl: undefined },
     "the temporary 10-second default also migrates to the 3-minute check interval");
   const [interimIntervalThread] = await interimIntervalRegistry.threads();
   assert.ok(interimIntervalThread.nextCheckAt >= interimOpenedAt + 179_900 &&
@@ -1051,6 +1052,7 @@ try {
 
   const ralphControllerRoot = path.join(temporaryRoot, "ralph-controller");
   const ralphControllerRegistry = await RalphRegistry.open(ralphControllerRoot, 20);
+  await ralphControllerRegistry.setFallbackIdleSeconds(0);
   await ralphControllerRegistry.setProjects([projectId]);
   const ralphCommands = new SupportCommandBus();
   const originalFetch = globalThis.fetch;
@@ -1166,7 +1168,7 @@ try {
     const continueCommand = await ralphCommands.claim("chrome-browser", ["ralph"], 1000);
     assert.equal(continueCommand.kind, "send_message");
     assert.equal(continueCommand.targetUrl, ralphUrl);
-    assert.equal(continueCommand.message, "Continue");
+    assert.equal(continueCommand.message, CONTINUE_MESSAGE);
     assert.equal(apiRequest.model, "gpt-5.6-terra");
     assert.deepEqual(apiRequest.reasoning, { effort: "low" });
     assert.equal("max_output_tokens" in apiRequest, false,
@@ -1322,6 +1324,17 @@ try {
         assistant: { synthetic: false, id: "a4", text: "A blocker remains." },
       },
     });
+    // After an API failure, the same question goes once to a temporary ChatGPT chat without tools.
+    await new Promise(resolve => setTimeout(resolve, 50));
+    const webJudge = await ralphCommands.claim("chrome-browser", ["threadMessaging"], 1000);
+    assert.equal(webJudge.kind, "send_message");
+    assert.equal(webJudge.temporary, true, "the web judge uses a temporary chat");
+    assert.equal(webJudge.targetUrl, "https://chatgpt.com/");
+    assert.equal(webJudge.connectorName, undefined, "the web judge gets no connector");
+    assert.match(webJudge.message, /Do not use any tools/);
+    assert.match(webJudge.message, /Finish the failing task\./, "the web judge sees the conversation");
+    ralphCommands.complete({ commandId: webJudge.id, browserId: "chrome-browser", kind: "send_message", ok: false,
+      error: "ChatGPT is unavailable in this test." });
     await new Promise(resolve => setTimeout(resolve, 20));
     assert.equal(apiRequestCount, 2);
     assert.ok(ralphOpenAiLogs.some(line => line.includes('"event":"request_failed"') &&
@@ -1329,7 +1342,7 @@ try {
       line.includes('"duration_ms":') && line.includes("Rate limit reached for test")),
       "the failure audit log includes the exact OpenAI error response body");
     assert.match((await ralphControllerRegistry.threads()).find(thread => thread.conversationUrl === failedRalphUrl).lastError,
-      /HTTP 429/, "an OpenAI failure remains visible in the RALPH thread state");
+      /HTTP 429[\s\S]*web judge also failed[\s\S]*ChatGPT is unavailable/, "both judge failures remain visible in the RALPH thread state");
     const persistedLogs = (await readFile(path.join(ralphControllerRoot, "ralph-openai.log"), "utf8"))
       .trim().split("\n").map(line => JSON.parse(line));
     assert.equal(persistedLogs.at(-2).event, "request_started");
@@ -1370,6 +1383,7 @@ try {
 
   const blockedAuditRoot = path.join(temporaryRoot, "ralph-blocked-audit");
   const blockedAuditRegistry = await RalphRegistry.open(blockedAuditRoot, 20);
+  await blockedAuditRegistry.setFallbackIdleSeconds(0);
   await blockedAuditRegistry.setProjects([projectId]);
   const blockedAuditCommands = new SupportCommandBus();
   let blockedApiRequestCount = 0;
@@ -1405,10 +1419,16 @@ try {
         assistant: { synthetic: false, id: "a5", text: "Work remains." },
       },
     });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    const blockedWebJudge = await blockedAuditCommands.claim("chrome-browser", ["threadMessaging"], 1000);
+    assert.equal(blockedWebJudge?.temporary, true, "the free web judge still runs when the API audit log is unavailable");
+    blockedAuditCommands.complete({ commandId: blockedWebJudge.id, browserId: "chrome-browser", kind: "send_message", ok: false,
+      error: "ChatGPT is unavailable in this test." });
     await new Promise(resolve => setTimeout(resolve, 20));
     assert.equal(blockedApiRequestCount, 0,
       "RALPH must not spend money when it cannot persist the request audit record");
-    assert.match((await blockedAuditRegistry.threads())[0].lastError, /Cannot persist the RALPH OpenAI audit log/);
+    assert.match((await blockedAuditRegistry.threads())[0].lastError,
+      /Cannot persist the RALPH OpenAI audit log[\s\S]*web judge also failed/);
   } finally {
     blockedAuditController.close();
     blockedAuditCommands.close();
@@ -1830,7 +1850,7 @@ async function testNewProjectComposerWithoutDataType(modernComposer = false, con
   });
   if (connectorName && !connectorAvailable) {
     assert.equal(response.ok, false);
-    assert.match(response.error, /connector "Codex" was not found/);
+    assert.match(response.error, /no connector named "Codex" or "Control"[\s\S]*Nothing was sent/);
     assert.equal(clickCount, 0, "a missing connector cannot send a worker without tools");
     return;
   }

@@ -7,177 +7,142 @@
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
-  <header class="masthead">
-    <div class="brand">
-      <span class="brand-mark" aria-hidden="true">
-        <svg viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>
-      </span>
-      <span class="brand-text">
-        <strong>Control Support</strong>
-        <small>Support extension</small>
-      </span>
-    </div>
-    <span id="connection" class="connection" data-state="pending">
-      <i aria-hidden="true"></i><span id="connectionLabel">Connecting</span>
-    </span>
-  </header>
-
-  <p id="threadsStatus" class="note status-banner" role="status" aria-live="polite"></p>
-
-  <nav class="tabs" role="tablist" aria-label="Sections">
-    <button id="tab-threads" class="tab" type="button" role="tab" data-panel="panel-threads"
-            aria-controls="panel-threads" aria-selected="true">Threads</button>
-    <button id="tab-settled" class="tab" type="button" role="tab" data-panel="panel-settled"
-            aria-controls="panel-settled" aria-selected="false" tabindex="-1">Settled <span id="settledCount" class="section-count">0</span></button>
-    <button id="tab-schedules" class="tab" type="button" role="tab" data-panel="panel-schedules"
-            aria-controls="panel-schedules" aria-selected="false" tabindex="-1">Schedules</button>
-    <button id="tab-settings" class="tab" type="button" role="tab" data-panel="panel-settings"
-            aria-controls="panel-settings" aria-selected="false" tabindex="-1">Settings</button>
-  </nav>
-
-  <div id="threadToolbar" class="toolbar">
-    <label class="search">
-      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-      <input id="threadSearch" type="search" aria-label="Search threads" placeholder="Search threads">
-    </label>
-    <button id="refreshThreads" class="button button-outline button-icon" type="button" aria-label="Refresh" title="Refresh">
-      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>
-    </button>
-  </div>
-  <main>
-    <section id="panel-threads" class="panel" role="tabpanel" aria-labelledby="tab-threads">
-      <div class="current-thread" data-legacy-continuation hidden>
-        <div><strong>Current thread</strong><p id="currentThreadStatus" class="note"></p></div>
-        <button id="markCurrentThread" class="button button-outline button-sm" type="button" disabled>Enable RALPH</button>
+  <div id="app" class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span id="connection" class="dot" data-state="pending" aria-hidden="true"></span>
+        <strong>Control</strong>
+        <span id="connectionLabel" class="muted small">Connecting</span>
       </div>
-      <details id="workingSection" class="thread-section" open hidden>
-        <summary>Working <i class="working-dot" aria-hidden="true"></i><span id="workingCount" class="section-count">0</span></summary>
-        <ul id="workingList" class="threads"></ul>
-      </details>
-      <details id="subagentThreadsSection" class="thread-section" open hidden>
-        <summary>Tasks <span id="subagentCount" class="section-count">0</span></summary>
-        <ul id="subagentThreadList" class="threads"></ul>
-      </details>
-      <details id="taskHistorySection" class="thread-section" hidden>
-        <summary>Recent task results <span id="taskHistoryCount" class="section-count">0</span></summary>
-        <ul id="taskHistoryList" class="threads"></ul>
-      </details>
-      <details id="activeSection" class="thread-section" open hidden>
-        <summary>Active <span id="activeCount" class="section-count">0</span></summary>
-        <ul id="threadList" class="threads"></ul>
-      </details>
-      <p id="threadsEmpty" class="empty" hidden><strong>No active threads.</strong>Working chats and tasks appear here.</p>
-    </section>
-    <section id="panel-settled" class="panel" role="tabpanel" aria-labelledby="tab-settled" hidden>
-      <p class="note panel-intro">Completed threads. Send a new message in a chat to start more work.</p>
-      <ul id="settledList" class="threads"></ul>
-    </section>
-    <section id="panel-schedules" class="panel" role="tabpanel" aria-labelledby="tab-schedules" hidden>
-      <form id="scheduleForm" class="card">
-        <div class="card-header">
-          <h2 id="scheduleFormTitle">Schedule a task</h2>
-          <p class="note">Each run starts a new normal ChatGPT chat. Keep the server running and Chrome's automation executor and task messaging enabled. Missed times are skipped.</p>
-        </div>
-        <label class="field">Prompt<textarea id="schedulePrompt" rows="3" required maxlength="180000" placeholder="What should ChatGPT do?"></textarea></label>
-        <label class="field">Date and time<input id="scheduleAt" type="datetime-local" step="1" required></label>
-        <p id="scheduleTimezone" class="note field-hint"></p>
-        <label class="toggle repeat-toggle">
-          <span class="toggle-text">Repeat</span>
-          <span class="switch"><input id="scheduleRepeat" type="checkbox"><i aria-hidden="true"></i></span>
-        </label>
-        <div id="scheduleInterval" class="interval-fields" hidden>
-          <label class="field">Every<input id="scheduleIntervalValue" type="number" min="1" max="525600" step="1" value="1" disabled required></label>
-          <label class="field">Unit<select id="scheduleIntervalUnit" aria-label="Unit" disabled><option value="60">Minutes</option><option value="3600">Hours</option><option value="86400">Days</option><option value="1">Seconds</option></select></label>
-        </div>
-        <button id="saveSchedule" class="button button-block" type="submit">Schedule task</button>
-        <button id="cancelScheduleEdit" class="button button-ghost button-block" type="button" hidden>Cancel editing</button>
-        <p id="scheduleStatus" class="note" role="status" aria-live="polite"></p>
-      </form>
-      <div class="list-heading">
-        <strong>Scheduled tasks</strong>
-        <button id="refreshSchedules" class="button button-ghost button-icon" type="button" aria-label="Refresh" title="Refresh">
-          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>
+      <div class="topbar-actions">
+        <button id="refresh" class="icon-button" type="button" aria-label="Refresh" title="Refresh">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>
+        </button>
+        <button id="openSettings" class="icon-button" type="button" aria-label="Settings" title="Settings">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
         </button>
       </div>
-      <ul id="scheduleList" class="threads"></ul>
-    </section>
-    <section id="panel-settings" class="panel" role="tabpanel" aria-labelledby="tab-settings" hidden>
-      <div class="card">
-        <div class="card-header">
-          <h2>Features</h2>
-          <p class="note">Enable the automation executor and task messaging in the Chrome profile that runs Control workers.</p>
-        </div>
-        <label class="toggle">
-          <span class="toggle-text">Thread sync<small>Bind threads to Control sessions.</small></span>
-          <span class="switch"><input id="threadSync" type="checkbox"><i aria-hidden="true"></i></span>
+    </header>
+
+    <p id="banner" class="banner" role="status" aria-live="polite" hidden></p>
+
+    <!-- Main view -->
+    <div id="mainView" class="view">
+      <nav class="tabs" role="tablist" aria-label="Sections">
+        <button class="tab" type="button" role="tab" id="tab-active" data-tab="active" aria-selected="true">Active <span class="count" id="count-active">0</span></button>
+        <button class="tab" type="button" role="tab" id="tab-tasks" data-tab="tasks" aria-selected="false" tabindex="-1">Tasks <span class="count" id="count-tasks">0</span></button>
+        <button class="tab" type="button" role="tab" id="tab-done" data-tab="done" aria-selected="false" tabindex="-1">Done <span class="count" id="count-done">0</span></button>
+        <button class="tab" type="button" role="tab" id="tab-schedules" data-tab="schedules" aria-selected="false" tabindex="-1">Schedules</button>
+      </nav>
+
+      <div id="listToolbar" class="toolbar">
+        <label class="select-all" title="Select all">
+          <input id="selectAll" type="checkbox" aria-label="Select all">
         </label>
-        <label class="toggle">
-          <span class="toggle-text">Automation browser executor<small>Allow this browser to run automation and reuse managed thread tabs. Enable only in Chrome.</small></span>
-          <span class="switch"><input id="automationExecutor" type="checkbox"><i aria-hidden="true"></i></span>
-        </label>
-        <label class="toggle">
-          <span class="toggle-text">Recover interrupted chats<small>Stop and continue after connection errors in this browser. Wait ten minutes after a rate limit. Works in Helium and Chrome.</small></span>
-          <span class="switch"><input id="errorRecovery" type="checkbox"><i aria-hidden="true"></i></span>
-        </label>
-        <label class="toggle">
-          <span class="toggle-text">Check unfinished chats<small>Check idle chats every 3 minutes. Chrome checks final responses only above the worked-duration threshold. A stopped chat without a final response receives Continue.</small></span>
-          <span class="switch"><input id="ralph" type="checkbox"><i aria-hidden="true"></i></span>
-        </label>
-        <label class="toggle">
-          <span class="toggle-text">Task and thread messaging<small>Execute bounded specifications and deliver reports to parents.</small></span>
-          <span class="switch"><input id="threadMessaging" type="checkbox"><i aria-hidden="true"></i></span>
-        </label>
-        <label class="toggle">
-          <span class="toggle-text">Gemini auto-allow tools<small>Automatically click Always allow on Gemini tool permission cards.</small></span>
-          <span class="switch"><input id="geminiAutoAllow" type="checkbox"><i aria-hidden="true"></i></span>
+        <label class="search">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input id="search" type="search" placeholder="Search" aria-label="Search">
         </label>
       </div>
 
-      <div class="card">
-        <h2><label for="ralphLoopIntervalSeconds">RALPH check interval (seconds)</label></h2>
-        <div class="input-row">
-          <input id="ralphLoopIntervalSeconds" type="number" min="120" max="86400" step="1" inputmode="numeric">
-          <button id="saveRalphLoopInterval" class="button" type="button">Save interval</button>
-        </div>
-        <p id="ralphLoopIntervalStatus" class="note">Default is 180 seconds (3 minutes). This controls how often chats are checked. Worker recovery uses the same interval.</p>
+      <div id="currentTab" class="current-tab" hidden>
+        <span class="muted small">This tab</span>
+        <span id="currentTabTitle" class="current-tab-title"></span>
+        <button id="watchCurrentTab" class="button button-small" type="button">Watch</button>
       </div>
 
-      <div class="card">
-        <h2><label for="ralphMinWorkedSeconds">Minimum worked duration (seconds)</label></h2>
-        <div class="input-row">
-          <input id="ralphMinWorkedSeconds" type="number" min="0" max="86400" step="1" inputmode="numeric">
-          <button id="saveRalphMinWorkedSeconds" class="button" type="button">Save duration</button>
-        </div>
-        <p id="ralphMinWorkedStatus" class="note">Default is 1800 seconds (30 minutes). Only a final response with a longer worked duration reaches the inspector. Error recovery and missing final responses continue directly.</p>
-      </div>
+      <main id="listArea" class="list-area">
+        <section id="panel-active" class="panel" role="tabpanel" aria-labelledby="tab-active"></section>
+        <section id="panel-tasks" class="panel" role="tabpanel" aria-labelledby="tab-tasks" hidden></section>
+        <section id="panel-done" class="panel" role="tabpanel" aria-labelledby="tab-done" hidden></section>
+        <section id="panel-schedules" class="panel" role="tabpanel" aria-labelledby="tab-schedules" hidden>
+          <div class="panel-head">
+            <button id="newSchedule" class="button button-small" type="button">New schedule</button>
+          </div>
+          <form id="scheduleForm" class="sheet" hidden>
+            <h2 id="scheduleFormTitle">New schedule</h2>
+            <label class="field">Prompt<textarea id="schedulePrompt" rows="3" required maxlength="180000" placeholder="What should ChatGPT do?"></textarea></label>
+            <label class="field">Date and time<input id="scheduleAt" type="datetime-local" step="1" required></label>
+            <p id="scheduleTimezone" class="muted small"></p>
+            <label class="switch-row"><span>Repeat</span><input id="scheduleRepeat" type="checkbox" role="switch"></label>
+            <div id="scheduleInterval" class="row" hidden>
+              <label class="field">Every<input id="scheduleIntervalValue" type="number" min="1" max="525600" step="1" value="1" disabled required></label>
+              <label class="field">Unit<select id="scheduleIntervalUnit" aria-label="Unit" disabled><option value="60">Minutes</option><option value="3600">Hours</option><option value="86400">Days</option><option value="1">Seconds</option></select></label>
+            </div>
+            <p class="muted small">Each run starts a new ChatGPT chat in the automation browser. Missed times are skipped.</p>
+            <div class="sheet-actions">
+              <button id="cancelScheduleEdit" class="button button-ghost" type="button">Cancel</button>
+              <button id="saveSchedule" class="button button-primary" type="submit">Schedule</button>
+            </div>
+            <p id="scheduleStatus" class="field-status" role="status" aria-live="polite"></p>
+          </form>
+          <ul id="scheduleList" class="rows"></ul>
+        </section>
+      </main>
 
-      <div class="card">
-        <h2><label for="geminiAccounts">Gemini round-robin accounts &amp; mode</label></h2>
-        <div class="input-row">
-          <input id="geminiAccounts" type="text" placeholder="1, 2" aria-label="Gemini account indices">
-          <input id="geminiModel" type="text" placeholder="Neon" aria-label="Gemini model" style="max-width: 96px">
-          <select id="geminiThinkingLevel" aria-label="Gemini thinking level">
-            <option value="high">High</option>
-            <option value="medium">Medium</option>
-            <option value="low">Low</option>
-          </select>
-        </div>
-        <div class="card-footer">
-          <button id="saveGeminiSettings" class="button" type="button">Save Gemini settings</button>
-        </div>
-        <p id="geminiSettingsStatus" class="note">Comma-separated /u/ account indices (e.g. 1, 2). New Gemini threads rotate across accounts and select this model &amp; thinking level.</p>
+      <div id="bulkBar" class="bulk-bar" hidden>
+        <span id="bulkCount" class="bulk-count"></span>
+        <div id="bulkActions" class="bulk-actions"></div>
+        <button id="bulkClear" class="icon-button" type="button" aria-label="Clear selection" title="Clear selection">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
       </div>
+    </div>
 
-            <div class="card" data-legacy-continuation hidden>
-        <h2><label for="ralphProjects">RALPH projects</label></h2>
-        <textarea id="ralphProjects" rows="5" spellcheck="false" placeholder="One project URL or project ID per line"></textarea>
-        <div class="card-footer">
-          <button id="saveRalphProjects" class="button" type="button">Save projects</button>
-        </div>
-        <p id="ralphProjectsStatus" class="note">These projects are registered automatically. Manual registrations and workers are also retained.</p>
+    <!-- Settings view -->
+    <div id="settingsView" class="view settings" hidden>
+      <div class="settings-head">
+        <button id="closeSettings" class="icon-button" type="button" aria-label="Back" title="Back">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+        </button>
+        <h1>Settings</h1>
       </div>
-    </section>
-  </main>
+      <div class="settings-body">
+        <section class="group">
+          <h2>This browser</h2>
+          <label class="switch-row"><span>Thread sync<small>Bind chats to Control sessions.</small></span><input id="threadSync" type="checkbox" role="switch"></label>
+          <label class="switch-row"><span>Automation executor<small>Run automation and managed chat tabs here. Turn on in Chrome only.</small></span><input id="automationExecutor" type="checkbox" role="switch"></label>
+          <label class="switch-row"><span>Task and thread messaging<small>Run delegated tasks and deliver their reports.</small></span><input id="threadMessaging" type="checkbox" role="switch"></label>
+          <label class="switch-row"><span>Check unfinished chats<small>Watch chats you open here and send Continue when work stopped early.</small></span><input id="ralph" type="checkbox" role="switch"></label>
+          <label class="switch-row"><span>Recover interrupted chats<small>Retry after connection errors; wait out rate limits.</small></span><input id="errorRecovery" type="checkbox" role="switch"></label>
+          <label class="switch-row"><span>Gemini auto-allow tools<small>Click Always allow on Gemini tool prompts.</small></span><input id="geminiAutoAllow" type="checkbox" role="switch"></label>
+        </section>
+
+        <section class="group">
+          <h2>Automatic continuation</h2>
+          <label class="number-row" for="ralphLoopIntervalSeconds"><span>Check interval<small>Seconds between checks (120–86400).</small></span>
+            <input id="ralphLoopIntervalSeconds" type="number" min="120" max="86400" step="1" inputmode="numeric" data-setting="loopIntervalSeconds"></label>
+          <label class="number-row" for="ralphMinWorkedSeconds"><span>Minimum worked duration<small>ChatGPT replies shorter than this count as finished.</small></span>
+            <input id="ralphMinWorkedSeconds" type="number" min="0" max="86400" step="1" inputmode="numeric" data-setting="minWorkedSeconds"></label>
+          <label class="number-row" for="ralphFallbackIdleSeconds"><span>Fallback judge delay<small>Idle seconds before a reply without a status line is judged. 0 judges at once.</small></span>
+            <input id="ralphFallbackIdleSeconds" type="number" min="0" max="86400" step="1" inputmode="numeric" data-setting="fallbackIdleSeconds"></label>
+          <p id="continuationStatus" class="field-status" role="status" aria-live="polite"></p>
+        </section>
+
+        <section class="group">
+          <h2>Gemini</h2>
+          <label class="number-row" for="geminiAccounts"><span>Accounts<small>/u/ numbers new chats rotate across.</small></span>
+            <input id="geminiAccounts" type="text" placeholder="0, 4, 8" spellcheck="false"></label>
+          <label class="number-row" for="geminiModel"><span>Model</span><input id="geminiModel" type="text" placeholder="Neon" spellcheck="false"></label>
+          <label class="number-row" for="geminiThinkingLevel"><span>Thinking level</span>
+            <select id="geminiThinkingLevel"><option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option></select></label>
+          <p id="geminiStatus" class="field-status" role="status" aria-live="polite"></p>
+        </section>
+
+        <section id="projectsGroup" class="group" hidden>
+          <h2>Watched projects</h2>
+          <textarea id="ralphProjects" rows="4" spellcheck="false" placeholder="One ChatGPT project URL or ID per line" aria-label="Watched projects"></textarea>
+          <div class="group-actions"><button id="saveRalphProjects" class="button button-small" type="button">Save projects</button></div>
+          <p id="projectsStatus" class="field-status" role="status" aria-live="polite"></p>
+        </section>
+      </div>
+    </div>
+
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden>
+      <span id="toastText"></span>
+      <button id="toastAction" class="toast-action" type="button" hidden></button>
+    </div>
+  </div>
 
   <script src="config.js"></script>
   <script src="popup.js"></script>
