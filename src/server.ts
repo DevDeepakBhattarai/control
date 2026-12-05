@@ -89,6 +89,7 @@ import { ScheduledTasks, createScheduleApi } from "./scheduled-tasks.js";
 import { createAgentApi } from "./agent-api.js";
 import { createVoiceApi, registerVoiceTool } from "./voice-api.js";
 import { createConsentPinPublisher } from "./consent-pins.js";
+import { TURN_STATUS_PROTOCOL } from "./turn-status.js";
 
 const PORT = Number(process.env.PORT ?? 6000);
 const HOST = process.env.HOST ?? "localhost";
@@ -1710,6 +1711,9 @@ function detectSupportedImageMimeType(buffer: Buffer) {
 function createMcpServer(ownerId: string) {
   const controls = browserService?.forSession(JSON.stringify([ownerId, controlSessionContext.getStore() ?? "default"]));
   const instructions = [
+    // Every conversation that uses this connector reports its turn status, so Control can resume
+    // a turn that stopped at a platform tool-call limit without asking another model.
+    TURN_STATUS_PROTOCOL,
     ...(threadSync ? [
       THREAD_SYNC_AGENT_INSTRUCTION,
       SUBAGENT_AGENT_INSTRUCTION,

@@ -69,7 +69,7 @@ try {
 	const command = await commands.claim("executor", ["threadMessaging"], 1000);
 	assert.equal(command.kind, "send_message");
 	assert.equal(command.message.split("\n")[0], "Edited before delivery", "delivery uses the edited prompt");
-	assert.match(command.message, /Use the "Codex" connector for all local work/, "the prompt tells the worker which connector to use");
+	assert.doesNotMatch(command.message, /connector/i, "a scheduled prompt is sent as written, without connector boilerplate");
 	assert.equal(command.connectorName, undefined, "the composer is not driven to attach the connector");
 	assert.equal(command.temporary, undefined, "scheduled occurrences use normal saved chats");
 	assert.equal(command.targetUrl, "https://chatgpt.com/");

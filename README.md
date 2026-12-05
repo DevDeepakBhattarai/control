@@ -162,7 +162,7 @@ OPENAI_API_KEY=
 
 Use `.env.example` as the complete reference. It also documents file-download limits, OAuth storage, terminal overrides, browser executable and profile overrides, token settings, and CORS settings.
 
-`PUBLIC_BASE_URL`, `MCP_PUBLIC_URL`, and `AUTH_ISSUER` must use the same origin. For a public deployment with exact redirect matching enabled, `ALLOWED_REDIRECT_URIS` must contain the exact ChatGPT OAuth callback URI.
+`PUBLIC_BASE_URL`, `MCP_PUBLIC_URL`, and `AUTH_ISSUER` must use the same origin. For a public deployment with exact redirect matching enabled, `ALLOWED_REDIRECT_URIS` must contain the exact ChatGPT OAuth callback URI. Older connectors use `https://chatgpt.com/connector/oauth/<connector-id>`. Apps made with ChatGPT's "Create as a plugin" form use `https://chatgpt.com/connector_platform_oauth_redirect`. Separate several URIs with commas. If the callback is missing, ChatGPT reports "Some app settings were rejected" and the server logs `[oauth/register] Rejected registration` with the URI it refused.
 
 Keep `HOST` on loopback. A public tunnel should forward to the local listener instead of exposing the Node process directly.
 
@@ -251,7 +251,33 @@ The service checks unfinished workers every 3 minutes by default, without classi
 
 ## Automatic continuation
 
-`RALPH_ENABLED` defaults to true and controls continuation of enrolled threads. Enable **Check unfinished chats** in both Helium and Chrome to enroll ordinary chats. Keep **Automation browser executor** enabled only in Chrome. Every 180 seconds by default, Helium can report the chat's state, and Chrome confirms an idle state before the API classifies its final response. `COMPLETE` settles the chat. `CONTINUE` sends `Continue`. A stopped chat without a final response receives `Continue` without a classifier call. Only final responses with a worked duration above 1800 seconds, or 30 minutes, reach the inspector by default. The Minimum worked duration setting changes this threshold independently of the check interval. Worker recovery uses task messaging and needs no classifier API key.
+`RALPH_ENABLED` defaults to true and controls continuation of enrolled threads. Enable **Check unfinished chats** in both Helium and Chrome to enroll ordinary chats. Keep **Automation browser executor** enabled only in Chrome. Every 180 seconds by default, Helium can report the chat's state, and Chrome confirms an idle state.
+
+Agents end every reply with a turn status line, and RALPH reads it first:
+
+| Last line | What RALPH does |
+| --- | --- |
+| `RALPH_STATUS: CONTINUE` | Sends `Continue` right away, once per turn |
+| `RALPH_STATUS: COMPLETE` or `RALPH_STATUS: BLOCKED` | Settles the chat |
+| `RALPH_STATUS: WAIT_CI` | Resumes the CI checkpoint after 5 minutes |
+
+The server's MCP instructions, delegated task prompts, API-created RALPH threads, and the [agent skills](#agent-skills-and-always-on-instructions) all ask for this line. A finished turn without it is a fallback case: after the **Fallback judge delay** (600 seconds by default; 0 asks at once), the OpenAI judge reads the whole visible conversation and answers `COMPLETE` or `CONTINUE`. If the API call fails for any reason, such as missing credits, Control asks the same question once in a temporary ChatGPT chat in the automation browser, without tools, reads the one-word answer, and closes that chat. Web judges run one at a time. A stopped chat without a final response receives `Continue` without a judge call. For ChatGPT, only unmarked final responses with a worked duration above the **Minimum worked duration** (1800 seconds by default) reach the judge. Worker recovery uses task messaging, sends `Continue` to a worker that reported `CONTINUE`, and needs no judge API key.
+
+### Automatic settling
+
+RALPH also stops watching a chat on its own when checking it again would only reopen the same tab. Each settled chat moves to **Done** with a reason under **Why**. While the sidebar is open, a short notice names the chat.
+
+| Situation | What RALPH does |
+| --- | --- |
+| The chat does not load, or every check fails | Waits twice as long after each miss, up to an hour. Settles as **Unreachable** after 6 misses in a row spanning at least an hour. |
+| The automation browser's account cannot open the chat | Settles as **Unreachable** on the second try. |
+| A sent `Continue` did not change the chat | Settles as **Stopped** after 3 checks. |
+| The agent answers `Continue` with the same reply twice | Settles as **Stopped**. |
+| 40 `Continue` messages in a row without a message from you | Settles as **Stopped**. Writing in the chat resets the count. |
+| A reply still shows as in progress | Checks less often as it runs, up to every 30 minutes. Settles as **Stopped** after 6 hours. |
+| `RALPH_STATUS: BLOCKED` | Settles under **Needs you**. |
+
+New activity in a settled chat, or **Reopen** in the sidebar, makes it active again with fresh counts.
 
 The extension detects visible stream interruptions, recognized response errors, and rate-limit notices in each browser. With **Recover interrupted chats** enabled, it stops the affected turn and sends `Continue` in the same tab. It scans open chats every 3 minutes as well as reacting to page changes, so a missed event or failed recovery gets another check. This includes user-opened Helium and Chrome chats. A rate limit waits ten minutes before dismissal and continuation. Recovery preserves temporary chats, protects the dedicated Voice chat, and stops if the tab navigates to another conversation. Error recovery does not start a RALPH loop.
 
@@ -342,6 +368,10 @@ The same server works with Gemini. Gemini discovers the OAuth endpoints and regi
   ```
 
 Gemini's callbacks (`https://oauth-redirect*.googleusercontent.com/r/...` and `/a/...`, and the Gemini Enterprise callback) are accepted even when `REQUIRE_EXACT_REDIRECT_URIS=true` pins the ChatGPT callback. Set `ALLOW_GEMINI_REDIRECTS=false` to turn this off. The Gemini CLI uses a loopback callback, which is always allowed. Gemini's persistent linking expects its refresh token not to be rotated, so clients that use Google's callbacks keep the same refresh token. Every other client still gets rotating refresh tokens.
+
+### Gemini accounts in more than one browser
+
+Google account numbers (`/u/<n>`) are per browser. A Gemini conversation opened in another browser keeps that browser's number, which can belong to a different account in the automation browser. Set `GEMINI_ACCOUNT_ALIASES` to `other:automation` pairs, such as `1:0,6:4,2:8`. When a monitored conversation will not open, RALPH retries it once under the mapped account and remembers the URL that works.
 
 ## Connect Claude
 
@@ -452,6 +482,24 @@ pnpm thread-sync-test
 
 `package.json` declares the project license as MIT.
 
+
+## Agent skills and always-on instructions
+
+The `skills/` folder holds three skills that teach any AI platform how to use Control:
+
+- `control-connector`: the turn status line, tool choice, images and files, browser control, and safety on the user's computer.
+- `control-delegation`: the `thread` tool, specifications, retries, reports, and Gemini account rotation.
+- `control-recovery`: what to do when Control or its extensions stop responding.
+
+Run `pnpm skills:build` to validate them and write upload-ready zips to `dist/skills/<platform>/`. Each platform needs a different layout, and the script handles it:
+
+| Platform | Where to upload | Zip layout |
+| --- | --- | --- |
+| Claude | Customize > Skills > Create skill > Upload a skill (code execution must be on) | `control-connector/SKILL.md` |
+| ChatGPT | Skills > Create > Upload from your computer | `control-connector/SKILL.md` |
+| Gemini | Customize > Skills > Create > Upload | `SKILL.md` at the zip root |
+
+Skills load only when a request matches them, so a rule that must hold in every chat also goes into the platform's always-on instructions. Paste `dist/skills/custom-instructions.txt` (under ChatGPT's 1500-character limit) into ChatGPT's custom instructions, Claude's personal preferences, and Gemini's instructions. The MCP server also sends the turn status rule to every client in its instructions.
 
 ## Agent instructions
 

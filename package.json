@@ -18,6 +18,7 @@
         "thread-tool-test": "pnpm build && node scripts/thread-tool-test.mjs",
         "voice-test": "pnpm build && node scripts/voice-api-test.mjs && node scripts/voice-worker-test.mjs && node scripts/voice-audio-test.mjs && node scripts/voice-dom-test.mjs",
         "build": "tsc -p tsconfig.build.json",
+        "skills:build": "node scripts/build-skills.mjs",
         "start": "node scripts/start.mjs",
         "tray": "node scripts/tray.mjs start",
         "tray:build": "node scripts/tray.mjs build",

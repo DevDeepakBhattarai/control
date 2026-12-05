@@ -1,6 +1,6 @@
 ﻿(() => {
   const handlerKey = "__localCodexGeminiSupportInstalled";
-  const contentScriptVersion = "1.22.0";
+  const contentScriptVersion = "1.24.1";
   if (globalThis[handlerKey]?.version === contentScriptVersion) return;
   globalThis[handlerKey] = { version: contentScriptVersion };
 
@@ -13,6 +13,9 @@
   const PAUSE_THREAD_TYPE = "local-codex-support/pause-thread-v1";
 
   const SEND_SETTLE_MS = 800;
+  const COMPOSER_SETTLE_MS = 400;
+  const RENDER_STALL_MS = 10_000;
+  const RELOAD_DELAY_MS = 250;
   const SEND_READY_TIMEOUT_MS = 3 * 60_000;
   const SEND_NAVIGATION_TIMEOUT_MS = 60_000;
   const THREAD_SETTLE_MS = 2_500;
@@ -197,6 +200,13 @@
   }
 
   function extractUserText(queryEl) {
+    // Gemini marks a single-line prompt aria-hidden (a screen-reader label repeats it), so read the
+    // visible prompt lines directly instead of through extractText, which strips aria-hidden nodes.
+    const lines = [...queryEl.querySelectorAll(".query-text-line")];
+    if (lines.length) {
+      const text = lines.map((line) => (line.textContent || "").replace(/\u00a0/g, " ").trimEnd()).join("\n").trim();
+      if (text) return text;
+    }
     const inner =
       queryEl.querySelector(".query-text, .user-query-text, [data-test-id='user-query-text']") ??
       queryEl;
@@ -218,7 +228,7 @@
     return Boolean(responseEl.querySelector("img, video, audio, canvas, generated-image"));
   }
 
-  function insertMessage(editor, text) {
+  async function insertMessage(editor, text) {
     editor.focus();
     if (editor.tagName === "TEXTAREA" || editor.tagName === "INPUT") {
       const proto = editor.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -230,38 +240,62 @@
       return;
     }
 
+    // Gemini's composer is a Quill editor. A single insertText containing newlines keeps only the
+    // first line in Quill's model, so the rest of the prompt is silently dropped on Send. Insert line
+    // by line with native paragraph breaks, then fall back to a paste, and verify the result each time.
+    const strategies = [
+      () => {
+        const lines = text.split(/\r?\n/);
+        let inserted = true;
+        lines.forEach((line, index) => {
+          if (index > 0) inserted = document.execCommand("insertParagraph", false) && inserted;
+          if (line) inserted = document.execCommand("insertText", false, line) && inserted;
+        });
+        return inserted;
+      },
+      () => {
+        const data = new DataTransfer();
+        data.setData("text/plain", text);
+        editor.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+        return true;
+      },
+    ];
+    for (const strategy of strategies) {
+      clearComposer(editor);
+      let inserted = false;
+      try {
+        inserted = strategy();
+      } catch {
+        inserted = false;
+      }
+      await sleep(COMPOSER_SETTLE_MS);
+      if (inserted && composerHolds(editor, text)) return;
+    }
+    throw new Error("Gemini composer did not accept the full message. Nothing was sent.");
+  }
+
+  function clearComposer(editor) {
+    editor.focus();
     const selection = window.getSelection();
     const range = document.createRange();
     range.selectNodeContents(editor);
     selection?.removeAllRanges();
     selection?.addRange(range);
-
-    let inserted = false;
     try {
       document.execCommand("delete", false);
-      inserted = document.execCommand("insertText", false, text);
     } catch {
-      inserted = false;
+      editor.replaceChildren(document.createElement("p"));
     }
-    const normalizedExpected = text.replace(/\s+/g, " ").trim();
-    const currentText = (editor.innerText || editor.textContent || "").replace(/\s+/g, " ").trim();
-    if (!inserted || currentText !== normalizedExpected) {
-      editor.replaceChildren();
-      const lines = text.split("\n");
-      for (const line of lines) {
-        const p = document.createElement("p");
-        if (line) p.textContent = line;
-        else p.appendChild(document.createElement("br"));
-        editor.appendChild(p);
-      }
-      editor.classList?.remove("ql-blank");
-    }
-    try {
-      editor.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
-    } catch {
-      editor.dispatchEvent(new Event("input", { bubbles: true }));
-    }
-    editor.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  function composerHolds(editor, text) {
+    const compact = (value) => value.replace(/\s+/g, "");
+    const expected = compact(text);
+    const actual = compact(editor.innerText || editor.textContent || "");
+    if (actual === expected) return true;
+    // Gemini can turn URLs or mentions into chips, which changes the visible text slightly. Accept that,
+    // but never a truncated prompt: the end of the message must be present.
+    return actual.length >= expected.length * 0.9 && actual.endsWith(expected.slice(-20));
   }
 
   async function sleep(ms) {
@@ -317,18 +351,68 @@
     return { status: "ok" };
   }
 
+  // Bounded copy of the visible conversation for Control's fallback judge. The first message is the
+  // original request, so it is always kept; long middles are trimmed.
+  function boundedTranscript(entries) {
+    const limited = entries
+      .filter(entry => entry.text)
+      .map(entry => ({ role: entry.role, text: entry.text.length > 20_000 ? `${entry.text.slice(0, 8_000)}\n[...]\n${entry.text.slice(-12_000)}` : entry.text }));
+    if (limited.length <= 1) return limited;
+    const kept = [];
+    let total = limited[0].text.length;
+    for (let index = limited.length - 1; index >= 1 && kept.length < 1_998; index -= 1) {
+      total += limited[index].text.length;
+      if (total > 200_000) break;
+      kept.unshift(limited[index]);
+    }
+    return [limited[0], ...kept];
+  }
+
+  function geminiTranscript() {
+    const entries = [
+      ...userQueries().map(element => ({ element, role: "user", text: extractUserText(element) })),
+      ...modelResponses().map(element => ({ element, role: "assistant", text: extractAssistantText(element) })),
+    ].sort((a, b) => (a.element.compareDocumentPosition(b.element) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
+    return boundedTranscript(entries.map(({ role, text }) => ({ role, text })));
+  }
+
+  // Gemini reveals a finished reply with a typewriter animation that only advances while the page is
+  // visible. Automation tabs are background tabs, and Windows marks a covered Chrome window hidden too,
+  // so a reply can sit half-rendered for hours. When the Stop button is gone (generation finished) but the
+  // hidden page shows no progress, reload: Gemini renders saved history immediately, without animation.
+  function lastResponseSignature() {
+    const responses = modelResponses();
+    return `${responses.length}|${responses.at(-1)?.textContent?.length ?? 0}`;
+  }
+
+  async function renderStalledWhileHidden() {
+    if (document.visibilityState !== "hidden" || getStopButton()) return false;
+    const before = lastResponseSignature();
+    // One timer, not a polling loop: Chrome throttles chained timers in long-hidden pages to once a minute.
+    await sleep(RENDER_STALL_MS);
+    return document.visibilityState === "hidden" && !getStopButton() && isRunning() && lastResponseSignature() === before;
+  }
+
+  async function runningResult(title) {
+    if (await renderStalledWhileHidden()) {
+      setTimeout(() => location.reload(), RELOAD_DELAY_MS);
+      return { status: "loading", ...(title ? { title } : {}) };
+    }
+    return { status: "running", ...(title ? { title } : {}) };
+  }
+
   async function inspectThread() {
     const title = threadTitle();
     const ready = await waitFor(() => getComposer(), 8_000);
     if (!ready) return { status: "loading", ...(title ? { title } : {}) };
-    if (isRunning()) return { status: "running", ...(title ? { title } : {}) };
+    if (isRunning()) return await runningResult(title);
 
     // Wait briefly to confirm Gemini is genuinely idle and not between tool calls.
     let lastSignature = "";
     let stableSince = automationNow();
     const deadline = automationNow() + 20_000;
     while (automationNow() < deadline) {
-      if (isRunning()) return { status: "running", ...(title ? { title } : {}) };
+      if (isRunning()) return await runningResult(title);
       const queries = userQueries();
       const responses = modelResponses();
       if (!queries.length) {
@@ -348,7 +432,7 @@
       await sleep(150);
     }
 
-    if (isRunning()) return { status: "running", ...(title ? { title } : {}) };
+    if (isRunning()) return await runningResult(title);
 
     const queries = userQueries();
     if (!queries.length) return { status: "loading", ...(title ? { title } : {}) };
@@ -372,6 +456,7 @@
         ...(title ? { title } : {}),
         workedSeconds: null,
         users,
+        transcript: geminiTranscript(),
         assistant: {
           synthetic: true,
           hasMedia: false,
@@ -388,6 +473,7 @@
       ...(title ? { title } : {}),
       workedSeconds: null,
       users,
+      transcript: geminiTranscript(),
       assistant: {
         synthetic: !assistantText,
         hasMedia: media,
@@ -428,7 +514,7 @@
       if (!menu) return;
 
       if (preferredModel) {
-        const modelRegex = new RegExp("\\b" + preferredModel.replace(/[.*+?^${}()|[\]\\]/g, "\\  async function sendMessage(message, options = {}) {") + "\\b", "i");
+        const modelRegex = new RegExp("\\b" + preferredModel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\b", "i");
         const modelItems = [...menu.querySelectorAll('gem-menu-item[role="menuitemradio"], [role="menuitemradio"]')];
         const targetModel = modelItems.find((item) => {
           const testId = item.getAttribute("data-test-id") || "";
@@ -491,6 +577,11 @@
       const ready = await waitFor(() => getComposer(), SEND_READY_TIMEOUT_MS);
       if (!ready) throw new Error("Gemini composer did not become available.");
 
+      if (existingConversationUrl && isRunning() && await renderStalledWhileHidden()) {
+        setTimeout(() => location.reload(), RELOAD_DELAY_MS);
+        throw new Error("Gemini was still rendering a finished reply in a hidden tab. The tab was reloaded; retry the send.");
+      }
+
       // Gemini cannot queue messages: stop any active generation before sending.
       if (options.stopBeforeSend || existingConversationUrl) {
         const stopButton = getStopButton();
@@ -506,11 +597,11 @@
         await selectGeminiMode(options.geminiModel, options.geminiThinkingLevel);
       }
 
-            const freshComposer = await waitFor(() => getComposer(), 15_000);
+      const freshComposer = await waitFor(() => getComposer(), 15_000);
       if (!freshComposer) throw new Error("Gemini composer disappeared before typing.");
       const previousUserCount = userQueries().length;
 
-      insertMessage(freshComposer.editor, message);
+      await insertMessage(freshComposer.editor, message);
       await sleep(SEND_SETTLE_MS);
 
       const sendButton = await waitFor(() => getSendButton(), 15_000);

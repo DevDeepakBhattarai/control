@@ -1,6 +1,6 @@
 (() => {
   const handlerKey = "__localCodexSupportInstalled";
-  const contentScriptVersion = "1.22.0";
+  const contentScriptVersion = "1.24.1";
   if (globalThis[handlerKey]?.version === contentScriptVersion) return;
   globalThis[handlerKey] = { version: contentScriptVersion };
 
@@ -418,6 +418,47 @@
     return false;
   }
 
+  // Bounded copy of the visible conversation for Control's fallback judge. The first message is the
+  // original request, so it is always kept; long middles are trimmed.
+  function boundedTranscript(entries) {
+    const limited = entries
+      .filter(entry => entry.text)
+      .map(entry => ({ role: entry.role, text: entry.text.length > 20_000 ? `${entry.text.slice(0, 8_000)}\n[...]\n${entry.text.slice(-12_000)}` : entry.text }));
+    if (limited.length <= 1) return limited;
+    const kept = [];
+    let total = limited[0].text.length;
+    for (let index = limited.length - 1; index >= 1 && kept.length < 1_998; index -= 1) {
+      total += limited[index].text.length;
+      if (total > 200_000) break;
+      kept.unshift(limited[index]);
+    }
+    return [limited[0], ...kept];
+  }
+
+  // Newer ChatGPT layout: each [data-turn-key] container holds one user message and its reply.
+  function chatgptUnitTranscript() {
+    const entries = [];
+    for (const container of document.querySelectorAll("[data-turn-key]")) {
+      const user = container.querySelector('[data-chatgpt-search-unit-key$=":user"]');
+      if (user) entries.push({ role: "user", text: extractText(userContent(user)) });
+      const reply = finalAssistantMessage(container);
+      if (reply) entries.push({ role: "assistant", text: extractText(reply) });
+    }
+    return boundedTranscript(entries);
+  }
+
+  function chatgptTranscript(turns) {
+    return boundedTranscript(turns.map(turn => {
+      if (turn.dataset.turn === "user") {
+        const message = turn.querySelector('[data-message-author-role="user"]');
+        const content = message?.querySelector('[data-testid="collapsible-user-message-content"]') ?? message;
+        return { role: "user", text: content ? extractText(content) : "" };
+      }
+      const parts = [...turn.querySelectorAll('[data-message-author-role="assistant"]')].map(extractText).filter(Boolean);
+      return { role: "assistant", text: parts.join("\n\n") };
+    }));
+  }
+
   async function inspectThread() {
     const title = threadTitle();
     const ready = await waitForConversationReady(5_000);
@@ -441,6 +482,7 @@
       if (isRunning()) return { status: "running", ...(title ? { title } : {}) };
       return {
         status: "idle", ...(title ? { title } : {}), workedSeconds, users,
+        transcript: chatgptUnitTranscript(),
         assistant: {
           synthetic: !text,
           hasMedia: hasAssistantMedia(lastTurn, userTurns().at(-1)),
@@ -480,6 +522,7 @@
         ...(title ? { title } : {}),
         workedSeconds,
         users,
+        transcript: chatgptTranscript(turns),
         assistant: {
           synthetic: true,
           text: "[Thread stopped before an assistant response was produced.]",
@@ -498,6 +541,7 @@
         ...(title ? { title } : {}),
         workedSeconds,
         users,
+        transcript: chatgptTranscript(turns),
         assistant: {
           synthetic: true,
           hasMedia: hasAssistantMedia(assistantTurn),
@@ -514,6 +558,7 @@
       ...(title ? { title } : {}),
       workedSeconds,
       users,
+      transcript: chatgptTranscript(turns),
       assistant: {
         synthetic: !text,
         hasMedia: hasAssistantMedia(assistantTurn),
@@ -644,16 +689,28 @@
     }, 30_000);
     if (!add) throw new Error("ChatGPT connector menu did not become available.");
     add.click();
-    const button = await waitFor(() => {
-      const matches = [...document.querySelectorAll('button[data-list-navigation-item="true"]')].filter(button =>
-        button.getClientRects().length && [...button.querySelectorAll("span")].some(span => span.textContent?.trim() === name));
-      return matches.length === 1 && isActionableButton(matches[0]) ? matches[0] : null;
-    }, 30_000);
-    if (!button) throw new Error(`ChatGPT connector ${JSON.stringify(name)} was not found in the composer menu.`);
-    button.click();
+    // The repository was renamed from Codex to Control, so accept either display name after the configured one.
+    const candidates = [...new Set([name, "Control", "Codex"])];
+    const menuItems = () => [...document.querySelectorAll('button[data-list-navigation-item="true"]')].filter(item => item.getClientRects().length);
+    const itemNames = item => [...item.querySelectorAll("span")].map(span => span.textContent?.trim()).filter(Boolean);
+    const found = await waitFor(() => {
+      for (const candidate of candidates) {
+        const matches = menuItems().filter(item => itemNames(item).includes(candidate));
+        if (matches.length === 1 && isActionableButton(matches[0])) return { button: matches[0], name: candidate };
+      }
+      return null;
+    }, 15_000);
+    if (!found) {
+      const shown = menuItems().map(item => itemNames(item)[0]).filter(label => label && !label.startsWith("@")).slice(0, 12);
+      if (typeof KeyboardEvent === "function") document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      throw new Error(`ChatGPT has no connector named ${candidates.map(candidate => JSON.stringify(candidate)).join(" or ")} in the composer menu, ` +
+        `so the worker would have no access to this computer. Nothing was sent. The menu shows: ${shown.join(", ") || "nothing"}. ` +
+        "Reconnect the Control connector in ChatGPT settings, or set CHATGPT_WORKER_CONNECTOR_NAME to its name.");
+    }
+    found.button.click();
     const mention = await waitFor(() => [...(getComposer()?.editor.querySelectorAll("[app-mention-display-name]") ?? [])]
-      .find(mention => mention.getAttribute("app-mention-display-name") === name), 10_000);
-    if (!mention) throw new Error(`ChatGPT did not attach connector ${JSON.stringify(name)}. The task was not sent.`);
+      .find(mention => mention.getAttribute("app-mention-display-name") === found.name), 10_000);
+    if (!mention) throw new Error(`ChatGPT did not attach connector ${JSON.stringify(found.name)}. The task was not sent.`);
   }
 
   function rateLimitNotice() {

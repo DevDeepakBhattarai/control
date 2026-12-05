@@ -240,7 +240,7 @@ try {
         <title>New chat - Google Gemini</title>
         <main id="history"></main>
         <input-area-v2>
-          <rich-textarea><div class="ql-editor ql-blank" contenteditable="true" role="textbox" aria-label="Enter a prompt for Gemini"></div></rich-textarea>
+          <rich-textarea><div class="ql-editor ql-blank" contenteditable="true" role="textbox" aria-label="Enter a prompt for Gemini"><p><br></p></div></rich-textarea>
           <button data-test-id="bard-mode-menu-button" aria-label="Open mode picker, currently Hydrogen Low">Hydrogen</button>
           <button class="send-button" aria-label="Send message" disabled>Send</button>
         </input-area-v2>
@@ -292,6 +292,19 @@ try {
         btn.disabled = !(editor.textContent || "").trim();
       };
       editor.addEventListener("input", syncBtn);
+      // Chrome splits a multi-line insertText into segments and reports each line break as an insertText
+      // input with null data. Gemini's Quill editor then re-renders with only the first line, as seen live.
+      editor.addEventListener("input", (event) => {
+        if (event.inputType !== "insertText" || event.data !== null) return;
+        setTimeout(() => {
+          const [first] = editor.childNodes;
+          editor.replaceChildren(first ?? document.createElement("p"));
+        }, 0);
+      });
+      const composerText = () => {
+        const paragraphs = [...editor.childNodes];
+        return (paragraphs.length ? paragraphs.map((p) => p.textContent).join("\n") : editor.textContent || "").trim();
+      };
       btn.addEventListener("click", () => {
         if (btn.classList.contains("stop")) {
           globalThis.stopClicks += 1;
@@ -302,7 +315,7 @@ try {
           return;
         }
         globalThis.sendClicks += 1;
-        const text = (editor.textContent || "").trim();
+        const text = composerText();
         if (location.pathname === "/app") {
           history.pushState({}, "", "/app/gem1234567890abcd");
           document.title = "Gemini Task - Google Gemini";
@@ -311,10 +324,24 @@ try {
         turn.className = "conversation-container";
         turn.id = "turn-" + globalThis.sendClicks;
         turn.innerHTML = `<user-query><div class="query-text"></div></user-query><model-response><message-content id="msg-${globalThis.sendClicks}"><div class="markdown"></div></message-content></model-response>`;
-        turn.querySelector(".query-text").textContent = text;
+        // Gemini renders each prompt line as p.query-text-line behind a screen-reader label, and marks a
+        // single-line prompt aria-hidden because the label already repeats it.
+        const queryText = turn.querySelector(".query-text");
+        const label = document.createElement("h5");
+        label.className = "cdk-visually-hidden screen-reader-user-query-label";
+        label.textContent = "You said " + text.slice(0, 40);
+        queryText.appendChild(label);
+        const lines = text.split("\n");
+        for (const line of lines) {
+          const p = document.createElement("p");
+          p.className = "query-text-line";
+          if (lines.length === 1) p.setAttribute("aria-hidden", "true");
+          p.textContent = line;
+          queryText.appendChild(p);
+        }
         turn.querySelector(".markdown").textContent = "Reply to: " + text;
         document.getElementById("history").appendChild(turn);
-        editor.textContent = "";
+        editor.innerHTML = "<p><br></p>";
         // Simulate active streaming after first send so stop-before-send is exercised!
         if (globalThis.sendClicks === 1) {
           btn.classList.add("stop");
@@ -357,6 +384,19 @@ try {
     assert.equal(idleCheck.result.users.length, 2);
     assert.equal(idleCheck.result.users[1].text, "Follow-up instruction");
     assert.equal(idleCheck.result.assistant.text, "Reply to: Follow-up instruction");
+    assert.deepEqual(idleCheck.result.transcript?.map(entry => entry.role), ["user", "assistant", "user", "assistant"],
+      "Gemini inspection returns the whole conversation in page order for the fallback judge");
+    assert.equal(idleCheck.result.transcript[0].text, "Start Gemini task");
+    assert.equal(idleCheck.result.transcript.at(-1).text, "Reply to: Follow-up instruction");
+
+    // Multi-line prompts must arrive whole. Quill keeps only the first line of a single multi-line insertText.
+    const multiLine = "Paragraph one.\n\nParagraph two.\nRALPH_STATUS: CONTINUE";
+    const thirdSend = await runGeminiCmd({ kind: "send_message", message: multiLine });
+    assert.equal(thirdSend.ok, true, thirdSend.error);
+    const multiLineCheck = await runGeminiCmd({ kind: "inspect_thread" });
+    assert.equal(multiLineCheck.ok, true, multiLineCheck.error);
+    assert.equal(multiLineCheck.result.users.at(-1).text, multiLine, "Gemini receives every line of a multi-line prompt");
+    assert.equal(multiLineCheck.result.transcript.at(-2).text, multiLine);
 
     // 3a-ii. Gemini auto-allow clicks "Always allow" on remy-confirmation-card-v2 automatically
     await geminiPage.evaluate(() => {
@@ -372,6 +412,51 @@ try {
     await geminiPage.waitForFunction(() => globalThis.autoAllowClicks === 1, null, { timeout: 5_000 });
     assert.equal(await geminiPage.evaluate(() => globalThis.autoAllowClicks), 1, "Gemini auto-allow must click Always allow");
 
+    // 3a-iii. A finished reply whose typewriter animation stalled in a hidden tab is recovered by a reload.
+    const stalledPage = await browser.newPage();
+    await stalledPage.route(`${GEMINI_ORIGIN}/**`, (route) =>
+      route.fulfill({
+        contentType: "text/html",
+        body: `<!doctype html>
+        <title>Stalled - Google Gemini</title>
+        <main><div class="conversation-container">
+          <user-query><div class="query-text"><p class="query-text-line">Question</p></div></user-query>
+          <model-response><message-content><div class="markdown animate" aria-busy="true">Partial ans</div></message-content></model-response>
+        </div></main>
+        <input-area-v2>
+          <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox" aria-label="Enter a prompt for Gemini"><p><br></p></div></rich-textarea>
+          <button class="send-button" aria-label="Send message" disabled>Send</button>
+        </input-area-v2>`,
+      }),
+    );
+    await stalledPage.goto(`${GEMINI_ORIGIN}/app/stalled1234567890`);
+    const installStalledPage = async (visibility) => {
+      await stalledPage.evaluate((state) => {
+        Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state });
+        globalThis.chrome = {
+          runtime: {
+            sendMessage: async () => ({ ok: true }),
+            onMessage: { addListener(fn) { globalThis.geminiListener = fn; } },
+          },
+          storage: { local: { get: async () => ({}) }, onChanged: { addListener() {} } },
+        };
+      }, visibility);
+      await stalledPage.addScriptTag({ content: await readFile("support-extension/gemini-content-script.js", "utf8") });
+    };
+    const inspectStalled = () => stalledPage.evaluate(() => new Promise((resolve) =>
+      globalThis.geminiListener({ type: "local-codex-support/automation-v1", command: { kind: "inspect_thread" } }, {}, resolve)));
+    await installStalledPage("visible");
+    const visibleCheck = await inspectStalled();
+    assert.equal(visibleCheck.result.status, "running", "A visible page is still animating, so it is reported running");
+    await stalledPage.reload();
+    await installStalledPage("hidden");
+    const reloaded = stalledPage.waitForEvent("load");
+    const stalledCheck = await inspectStalled();
+    assert.equal(stalledCheck.ok, true, stalledCheck.error);
+    assert.equal(stalledCheck.result.status, "loading", "A hidden page with no Stop button and no progress is reloaded");
+    await reloaded;
+    await stalledPage.close();
+
     // 3b. Claude Duet DOM test: channel creation + message delivery
     const duetPage = await browser.newPage();
     await duetPage.route(`${CLAUDE_ORIGIN}/duet**`, (route) =>
@@ -383,6 +468,8 @@ try {
           <div id="rooms"></div>
           <button type="button" data-part="room-new" aria-label="New channel or group">New channel</button>
         </aside>
+        <!-- Hidden automation tabs never finish exit animations, so a closed menu from an earlier attempt lingers. -->
+        <div id="stale"><div role="menu" data-closed="" data-ending-style=""><div role="menuitem">New channel</div></div></div>
         <div id="portal"></div>
         <div data-cds="ChatComposer" data-testid="messages-composer">
           <textarea data-cds="ChatComposerEditor" aria-label="Message Claude Duet"></textarea>
@@ -420,7 +507,7 @@ try {
         const portal = document.getElementById("portal");
         portal.innerHTML = `<div role="menu"><div role="menuitem" id="menu-new-channel">New channel</div><div role="menuitem">New group</div></div>`;
         document.getElementById("menu-new-channel").addEventListener("click", () => {
-          portal.innerHTML = `<div role="dialog"><input placeholder="Q4 planning" /><button type="button">Cancel</button><button type="submit" disabled>Create</button></div>`;
+          portal.innerHTML = `<div role="dialog" data-open="" data-starting-style="" style="opacity: 0"><input placeholder="Q4 planning" /><button type="button">Cancel</button><button type="submit" disabled>Create</button></div>`;
           const input = portal.querySelector("input");
           const createBtn = portal.querySelector('button[type="submit"]');
           input.addEventListener("input", () => { createBtn.disabled = !input.value.trim(); });

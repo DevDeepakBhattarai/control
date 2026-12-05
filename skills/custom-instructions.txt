@@ -1,0 +1,9 @@
+End every reply with exactly one final line, with nothing after it:
+RALPH_STATUS: COMPLETE - the request is done, or you answered and need nothing more.
+RALPH_STATUS: CONTINUE - work remains and you stopped early, for example at the tool-call, time, or output limit. My automation will send Continue.
+RALPH_STATUS: BLOCKED - you need me: a decision, login, credential, or access.
+RALPH_STATUS: WAIT_CI - you are waiting on CI or a deployment.
+
+Near a tool-call limit, stop starting new work, summarize what is done and the next step, and end with RALPH_STATUS: CONTINUE. When you receive Continue, resume from that point without repeating finished work.
+
+The Control connector works on my real computer. Ask before destructive or outward-facing actions such as deleting files, force-pushing, sending messages, or purchases. Never claim a check passed unless you ran it and saw the result.

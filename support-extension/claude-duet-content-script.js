@@ -1,6 +1,6 @@
 ﻿(() => {
   const handlerKey = "__localCodexClaudeDuetSupportInstalled";
-  const contentScriptVersion = "1.22.0";
+  const contentScriptVersion = "1.24.1";
   if (globalThis[handlerKey]?.version === contentScriptVersion) return;
   globalThis[handlerKey] = { version: contentScriptVersion };
 
@@ -87,6 +87,16 @@
     if (!element.getClientRects?.().length) return false;
     const style = getComputedStyle(element);
     return style.display !== "none" && style.visibility !== "hidden" && style.opacity !== "0";
+  }
+
+  // Claude's menus and dialogs fade in from opacity 0 and stay mounted while they fade out, and both steps
+  // wait for animation frames. Automation tabs are hidden, so an opening dialog can stay at opacity 0 and a
+  // closed menu can linger. Treat an overlay as present when it is laid out and not closing, at any opacity.
+  function isOpenOverlayElement(element) {
+    if (!element?.getClientRects?.().length) return false;
+    if (element.closest('[data-closed], [data-ending-style]')) return false;
+    const style = getComputedStyle(element);
+    return style.display !== "none" && style.visibility !== "hidden";
   }
 
   function isActionableButton(button) {
@@ -209,10 +219,10 @@
     const menuItem = await waitFor(
       () => {
         const items = [...document.querySelectorAll('[role="menuitem"]')];
-        const menuMatch = items.find((el) => isVisible(el) && /^New channel$/i.test((el.textContent ?? "").trim()));
+        const menuMatch = items.find((el) => isOpenOverlayElement(el) && /^New channel$/i.test((el.textContent ?? "").trim()));
         if (menuMatch) return menuMatch;
         return [...document.querySelectorAll('[role="menu"] button, [data-base-ui-portal] button')]
-          .find((el) => el !== newBtn && !el.matches('[data-part="room-new"]') && isVisible(el) && /^New channel$/i.test((el.textContent ?? "").trim()));
+          .find((el) => el !== newBtn && !el.matches('[data-part="room-new"]') && isOpenOverlayElement(el) && /^New channel$/i.test((el.textContent ?? "").trim()));
       },
       10_000,
     );
@@ -222,7 +232,7 @@
 
     // Fill out the New channel dialog.
     const dialogState = await waitFor(() => {
-      const dialogs = [...document.querySelectorAll('[role="dialog"]')].filter(isVisible);
+      const dialogs = [...document.querySelectorAll('[role="dialog"]')].filter(isOpenOverlayElement);
       for (const dialog of dialogs) {
         const input = dialog.querySelector("input");
         const submit = [...dialog.querySelectorAll('button[type="submit"], button')].find((btn) =>
@@ -239,7 +249,8 @@
 
     const enabledSubmit = await waitFor(() => {
       const btn = [...dialogState.dialog.querySelectorAll('button[type="submit"], button')].find((el) =>
-        /^Create$/i.test((el.textContent ?? "").trim()) && isActionableButton(el),
+        /^Create$/i.test((el.textContent ?? "").trim()) && isOpenOverlayElement(el) && !el.disabled &&
+          el.getAttribute("aria-disabled") !== "true",
       );
       return btn ?? null;
     }, 10_000);

@@ -171,6 +171,9 @@ try {
 	assert.equal(idle.result.users.at(-1).id, "new");
 	assert.equal(idle.result.users.at(-1).text, "Run the assigned check.\n\nPublish its complete report.");
 	assert.equal(idle.result.assistant.text, "Stopped after the assigned check.");
+	assert.equal(idle.result.transcript?.at(-1)?.role, "assistant", "ChatGPT inspection returns the conversation for the fallback judge");
+	assert.equal(idle.result.transcript.at(-1).text, "Stopped after the assigned check.");
+	assert.ok(idle.result.transcript.some(entry => entry.role === "user" && entry.text === "Run the assigned check.\n\nPublish its complete report."));
 	await page.evaluate(() => {
 		const final = [...document.querySelectorAll('[data-markdown-text-tone="primary"]')].at(-1);
 		globalThis.originalFinalMarkup = final.innerHTML;

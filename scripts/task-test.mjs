@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:
 import os from "node:os";
 import path from "node:path";
 import { SubagentJobRegistry } from "../dist/subagent-jobs.js";
-import { RalphController, RalphRegistry, SubagentResultController, SupportCommandBus, taskActionHandler } from "../dist/chatgpt-support.js";
+import { RalphController, RalphRegistry, SubagentResultController, SupportCommandBus, reportFromChatReply, taskActionHandler } from "../dist/chatgpt-support.js";
 
 const directory = await mkdtemp(path.join(os.tmpdir(), "task-test-"));
 const jobs = await SubagentJobRegistry.open(directory);
@@ -60,6 +60,40 @@ try {
     assert.equal(await registry.isActive(child.threadId), false);
     assert.equal(await bus.claim("browser", ["threadMessaging"], 0), undefined, "completion never sends a parent wake-up");
   } finally { Date.now = realNow; monitor.close(); bus.close(); }
+
+  // Observed live: a ChatGPT worker without the connector replied "Outcome: blocked" and RALPH_STATUS: BLOCKED,
+  // could not write the report file, and was nudged in a loop. Its chat reply is now published as the report.
+  assert.equal(reportFromChatReply("Done, nothing to report.\nRALPH_STATUS: COMPLETE"), undefined,
+    "a reply without an Outcome line is not a report");
+  assert.equal(reportFromChatReply("**Outcome: Failed** - two checks broke\nCheck A failed.\n\nRALPH_STATUS: COMPLETE"),
+    "Outcome: failed\n\n(Captured from the worker's chat reply because it did not write the report file.)\ntwo checks broke\nCheck A failed.");
+  {
+    const blockedChild = { threadId: "33333333-3333-4333-8333-333333333333", conversationUrl: "https://chatgpt.com/c/33333333-3333-4333-8333-333333333333" };
+    const registry = await RalphRegistry.open(path.join(directory, "ralph-blocked"), 1);
+    await registry.register(blockedChild.conversationUrl, { agentCreated: true });
+    const blocked = await jobs.create({ threadId: "api:blocked" });
+    await jobs.assignChild(blocked.jobId, blockedChild);
+    const bus = new SupportCommandBus(undefined, undefined, 0, undefined, registry);
+    await registry.setLoopIntervalSeconds(1800);
+    const monitor = new SubagentResultController(jobs, bus, async () => {}, registry, 60_000);
+    const realNow = Date.now;
+    try {
+      Date.now = () => realNow() + 1800_001;
+      await monitor.tick();
+      const command = await bus.claim("browser", ["threadMessaging"], 1000);
+      assert.equal(command.kind, "inspect_thread");
+      bus.complete({ commandId: command.id, browserId: "browser", kind: "inspect_thread", ok: true, result: {
+        status: "idle", users: [], workedSeconds: null,
+        assistant: { synthetic: false, text: "Outcome: blocked\n\nBlocker: the Control connector is not available in this chat.\n\nRALPH_STATUS: BLOCKED" },
+      } });
+      await new Promise(resolve => setTimeout(resolve, 20));
+      const job = await jobs.job(blocked.jobId);
+      assert.equal(job.state, "complete", "a blocked worker's chat report completes the job");
+      assert.equal(job.outcome, "blocked");
+      assert.match(await readFile(blocked.resultPath, "utf8"), /connector is not available/);
+      assert.equal(await bus.claim("browser", ["threadMessaging"], 0), undefined, "the blocked worker is not nudged again");
+    } finally { Date.now = realNow; monitor.close(); bus.close(); }
+  }
   const legacyRoot = path.join(directory, "legacy-task-storage");
   const legacyDirectory = path.join(legacyRoot, "subagents");
   await mkdir(legacyDirectory, { recursive: true });
